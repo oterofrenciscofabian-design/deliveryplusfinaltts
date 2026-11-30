@@ -1,0 +1,8 @@
+{
+  "name": "Delivery Plus",
+  "description": "Plataforma logística hiperlocal para el piloto en Villa Cabello, Posadas, Misiones.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
