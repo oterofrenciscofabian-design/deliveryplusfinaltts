@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Trash2, UserPlus, AlertCircle } from 'lucide-react';
+import { Trash2, UserPlus, AlertCircle, ShieldCheck, Eye, EyeOff } from 'lucide-react';
 import {
   AVAILABILITY_LABELS,
   ROLE_LABELS,
@@ -11,9 +11,14 @@ import {
   type UserRole,
   type VehicleType,
 } from '../domain/dispatch';
+import type { RiderPublicProfileView } from '../domain/pilotPolicy';
+import { RiderPublicProfileModal } from './RiderPublicProfileModal';
 
 interface ProfilesViewProps {
   profiles: PilotProfile[];
+  riderPublicProfiles: RiderPublicProfileView[];
+  activeRole: UserRole;
+  activeProfileId: string;
   onCreateProfile: (payload: {
     name: string;
     role: UserRole;
@@ -27,13 +32,21 @@ interface ProfilesViewProps {
     availability: RiderAvailability,
     rainGearReady?: boolean
   ) => Promise<void>;
+  onSavePublicProfile: (
+    riderId: string,
+    payload: { displayName: string; photoUrl: string | null; publicConsent: boolean }
+  ) => Promise<void>;
   onDeleteProfile: (profileId: string) => Promise<void>;
 }
 
 export function ProfilesView({
   profiles,
+  riderPublicProfiles,
+  activeRole,
+  activeProfileId,
   onCreateProfile,
   onUpdateAvailability,
+  onSavePublicProfile,
   onDeleteProfile,
 }: ProfilesViewProps) {
   const [name, setName] = useState('');
@@ -45,6 +58,7 @@ export function ProfilesView({
   const [formError, setFormError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [editingRider, setEditingRider] = useState<PilotProfile | null>(null);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -84,6 +98,10 @@ export function ProfilesView({
     }
   }
 
+  const editingPublicView = editingRider
+    ? riderPublicProfiles.find((rp) => rp.profileId === editingRider.id) ?? null
+    : null;
+
   return (
     <div className="mx-auto max-w-7xl space-y-8 px-4 py-8 sm:px-6 lg:px-8">
       <div className="border-b border-[#16233B] pb-6">
@@ -94,8 +112,8 @@ export function ProfilesView({
           Perfiles y disponibilidad
         </h1>
         <p className="mt-2 max-w-2xl text-sm text-slate-400">
-          Registrá comercios, emprendedores, repartidores u operadores del piloto. La
-          disponibilidad de cada repartidor registra la hora real de última actualización.
+          Registrá comercios, emprendedores, repartidores u operadores del piloto. Cada repartidor
+          decide explícitamente si comparte su ficha pública acotada para envíos asignados.
         </p>
       </div>
 
@@ -250,89 +268,147 @@ export function ProfilesView({
             </div>
           ) : (
             <div className="space-y-3" data-testid="profiles-list">
-              {profiles.map((prof) => (
-                <div
-                  key={prof.id}
-                  className="rounded-xl border border-[#16233B] bg-[#080F1D] p-4"
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
-                        <span className="font-medium text-[#38BDF8]">
-                          {ROLE_LABELS[prof.role]}
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span>{prof.zone}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="font-mono tabular-nums">{prof.phone}</span>
-                        {prof.isSandboxTest && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="text-amber-300">Registro de prueba</span>
-                          </>
-                        )}
+              {profiles.map((prof) => {
+                const publicProfile =
+                  prof.role === 'repartidor'
+                    ? riderPublicProfiles.find((rp) => rp.profileId === prof.id) ?? null
+                    : null;
+                const canConfigurePublic =
+                  prof.role === 'repartidor' &&
+                  (activeRole === 'admin' ||
+                    (activeRole === 'repartidor' && activeProfileId === prof.id));
+
+                return (
+                  <div
+                    key={prof.id}
+                    className="rounded-xl border border-[#16233B] bg-[#080F1D] p-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400">
+                          <span className="font-medium text-[#38BDF8]">
+                            {ROLE_LABELS[prof.role]}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{prof.zone}</span>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">{prof.phone}</span>
+                          {prof.isSandboxTest && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-amber-300">Registro de prueba</span>
+                            </>
+                          )}
+                        </div>
+                        <h3 className="mt-1 text-base font-semibold text-white">{prof.name}</h3>
                       </div>
-                      <h3 className="mt-1 text-base font-semibold text-white">{prof.name}</h3>
+
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(prof.id)}
+                        aria-label={`Eliminar perfil ${prof.name}`}
+                        className="cursor-pointer rounded-lg p-2 text-slate-400 hover:bg-[#10203B] hover:text-red-300"
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </button>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(prof.id)}
-                      aria-label={`Eliminar perfil ${prof.name}`}
-                      className="cursor-pointer rounded-lg p-2 text-slate-400 hover:bg-[#10203B] hover:text-red-300"
-                    >
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    </button>
+                    {prof.role === 'repartidor' && (
+                      <div className="mt-3 space-y-3 border-t border-[#16233B] pt-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="text-slate-400">
+                            Vehículo:{' '}
+                            <span className="text-slate-200">
+                              {prof.vehicle ? VEHICLE_LABELS[prof.vehicle] : 'Moto'}
+                            </span>
+                            <span aria-hidden="true"> · </span>
+                            <span>
+                              {prof.rainGearReady
+                                ? 'Equipo de lluvia listo'
+                                : 'Sin equipo de lluvia'}
+                            </span>
+                            <span aria-hidden="true"> · </span>
+                            <span className="font-mono tabular-nums">
+                              Señal: {formatLocalDateTime(prof.availabilityUpdatedAt)}
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <label htmlFor={`avail-${prof.id}`} className="sr-only">
+                              Disponibilidad de {prof.name}
+                            </label>
+                            <select
+                              id={`avail-${prof.id}`}
+                              value={prof.availability ?? 'disponible'}
+                              onChange={(e) =>
+                                onUpdateAvailability(
+                                  prof.id,
+                                  e.target.value as RiderAvailability,
+                                  prof.rainGearReady
+                                )
+                              }
+                              className="rounded-lg border border-[#1E3356] bg-[#050A14] px-2.5 py-1.5 text-xs text-white focus:border-[#38BDF8] focus:outline-none"
+                            >
+                              {(Object.keys(AVAILABILITY_LABELS) as RiderAvailability[]).map(
+                                (st) => (
+                                  <option key={st} value={st}>
+                                    {AVAILABILITY_LABELS[st]}
+                                  </option>
+                                )
+                              )}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#132038] pt-2.5">
+                          <div className="flex items-center gap-2 text-slate-300">
+                            {publicProfile?.publicConsent ? (
+                              <>
+                                <Eye className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+                                <span>
+                                  Ficha pública activa ({publicProfile.displayName}) ·{' '}
+                                  {publicProfile.statsNotice}
+                                </span>
+                              </>
+                            ) : (
+                              <>
+                                <EyeOff className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                                <span className="text-slate-400">
+                                  Ficha pública oculta (sin consentimiento activo)
+                                </span>
+                              </>
+                            )}
+                          </div>
+
+                          {canConfigurePublic && (
+                            <button
+                              type="button"
+                              onClick={() => setEditingRider(prof)}
+                              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#243B61] bg-[#050A14] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#38BDF8]/60 hover:text-white"
+                            >
+                              <ShieldCheck className="h-3.5 w-3.5 text-[#38BDF8]" aria-hidden="true" />
+                              <span>Configurar ficha pública</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
-
-                  {prof.role === 'repartidor' && (
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#16233B] pt-3 text-xs">
-                      <div className="text-slate-400">
-                        Vehículo:{' '}
-                        <span className="text-slate-200">
-                          {prof.vehicle ? VEHICLE_LABELS[prof.vehicle] : 'Moto'}
-                        </span>
-                        <span aria-hidden="true"> · </span>
-                        <span>
-                          {prof.rainGearReady ? 'Equipo de lluvia listo' : 'Sin equipo de lluvia'}
-                        </span>
-                        <span aria-hidden="true"> · </span>
-                        <span className="font-mono tabular-nums">
-                          Señal: {formatLocalDateTime(prof.availabilityUpdatedAt)}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2">
-                        <label htmlFor={`avail-${prof.id}`} className="sr-only">
-                          Disponibilidad de {prof.name}
-                        </label>
-                        <select
-                          id={`avail-${prof.id}`}
-                          value={prof.availability ?? 'disponible'}
-                          onChange={(e) =>
-                            onUpdateAvailability(
-                              prof.id,
-                              e.target.value as RiderAvailability,
-                              prof.rainGearReady
-                            )
-                          }
-                          className="rounded-lg border border-[#1E3356] bg-[#050A14] px-2.5 py-1.5 text-xs text-white focus:border-[#38BDF8] focus:outline-none"
-                        >
-                          {(Object.keys(AVAILABILITY_LABELS) as RiderAvailability[]).map((st) => (
-                            <option key={st} value={st}>
-                              {AVAILABILITY_LABELS[st]}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
       </div>
+
+      {editingRider && (
+        <RiderPublicProfileModal
+          rider={editingRider}
+          existingView={editingPublicView}
+          onClose={() => setEditingRider(null)}
+          onSave={onSavePublicProfile}
+        />
+      )}
     </div>
   );
 }

@@ -15,11 +15,13 @@ import {
   createProfile,
   deleteProfile,
   fetchConfigStatus,
+  fetchLiveWeather,
   fetchPilotState,
   seedSandboxData,
   transitionOrder,
   updateRiderAvailability,
   updateWeatherReport,
+  upsertRiderPublicProfile,
   type ConfigStatusResponse,
 } from './services/pilotApi';
 import {
@@ -35,6 +37,8 @@ import {
   type WeatherCondition,
   type WeatherReport,
 } from './domain/dispatch';
+import type { RiderPublicProfileView } from './domain/pilotPolicy';
+import type { LiveWeatherPayload } from './domain/weather';
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<AppSection>('inicio');
@@ -45,9 +49,13 @@ export default function App() {
   const [activeRole, setActiveRole] = useState<UserRole>('admin');
   const [activeProfileId, setActiveProfileId] = useState<string>('');
   const [profiles, setProfiles] = useState<PilotProfile[]>([]);
+  const [riderPublicProfiles, setRiderPublicProfiles] = useState<RiderPublicProfileView[]>([]);
   const [orders, setOrders] = useState<DeliveryOrder[]>([]);
   const [metrics, setMetrics] = useState<PilotMetrics | null>(null);
   const [weatherReport, setWeatherReport] = useState<WeatherReport | null>(null);
+  const [liveWeather, setLiveWeather] = useState<LiveWeatherPayload | null>(null);
+  const [liveWeatherLoading, setLiveWeatherLoading] = useState<boolean>(false);
+  const [liveWeatherError, setLiveWeatherError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [createOrderOpen, setCreateOrderOpen] = useState<boolean>(false);
@@ -95,6 +103,21 @@ export default function App() {
     };
   }, [supabase]);
 
+  const loadLiveWeather = useCallback(async () => {
+    setLiveWeatherLoading(true);
+    setLiveWeatherError(null);
+    try {
+      const data = await fetchLiveWeather();
+      setLiveWeather(data);
+    } catch (err) {
+      setLiveWeatherError(
+        err instanceof Error ? err.message : 'No se pudo consultar el servicio de clima.'
+      );
+    } finally {
+      setLiveWeatherLoading(false);
+    }
+  }, []);
+
   const loadState = useCallback(
     async (role: UserRole, profileId?: string) => {
       if (configStatus?.mode === 'misconfigured_production') {
@@ -105,6 +128,7 @@ export default function App() {
       if (configStatus?.mode === 'supabase' && !authUserEmail) {
         setLoading(false);
         setProfiles([]);
+        setRiderPublicProfiles([]);
         setOrders([]);
         setMetrics(null);
         return;
@@ -115,6 +139,7 @@ export default function App() {
       try {
         const data = await fetchPilotState(role, profileId);
         setProfiles(data.profiles);
+        setRiderPublicProfiles(data.riderPublicProfiles ?? []);
         setOrders(data.orders);
         setMetrics(data.metrics);
         setWeatherReport(data.weatherReport);
@@ -153,6 +178,11 @@ export default function App() {
     }
     loadState(activeRole, resolvedId || undefined);
   }, [configStatus, authChecked, activeRole, activeProfileId, loadState]);
+
+  useEffect(() => {
+    if (!configStatus || configStatus.mode === 'misconfigured_production') return;
+    loadLiveWeather();
+  }, [configStatus, loadLiveWeather]);
 
   const requesters = useMemo(
     () =>
@@ -214,6 +244,18 @@ export default function App() {
     rainGearReady?: boolean
   ) {
     await updateRiderAvailability(profileId, availability, rainGearReady);
+    await refreshCurrent();
+  }
+
+  async function handleSavePublicProfile(
+    riderId: string,
+    payload: { displayName: string; photoUrl: string | null; publicConsent: boolean }
+  ) {
+    await upsertRiderPublicProfile(riderId, {
+      ...payload,
+      actorRole: activeRole,
+      actorProfileId: activeRole === 'admin' ? undefined : activeProfile?.id,
+    });
     await refreshCurrent();
   }
 
@@ -353,11 +395,16 @@ export default function App() {
                 activeProfileId={activeProfileId}
                 onChangeRole={handleChangeRole}
                 profiles={profiles}
+                riderPublicProfiles={riderPublicProfiles}
                 orders={orders}
                 weatherReport={weatherReport}
+                liveWeather={liveWeather}
+                liveWeatherLoading={liveWeatherLoading}
+                liveWeatherError={liveWeatherError}
                 loading={loading}
                 error={error}
                 onRetry={refreshCurrent}
+                onRefreshLiveWeather={loadLiveWeather}
                 onOpenCreateOrder={() => setCreateOrderOpen(true)}
                 onGoToProfiles={() => setActiveSection('perfiles')}
                 onAssignOrder={handleAssignOrder}
@@ -370,8 +417,12 @@ export default function App() {
             {activeSection === 'perfiles' && (
               <ProfilesView
                 profiles={profiles}
+                riderPublicProfiles={riderPublicProfiles}
+                activeRole={activeRole}
+                activeProfileId={activeProfileId}
                 onCreateProfile={handleCreateProfile}
                 onUpdateAvailability={handleUpdateAvailability}
+                onSavePublicProfile={handleSavePublicProfile}
                 onDeleteProfile={handleDeleteProfile}
               />
             )}

@@ -96,35 +96,41 @@ export function PilotRoadmapView({
         <section className="space-y-4 rounded-xl border border-[#16233B] bg-[#080F1D] p-6">
           <div className="flex items-center gap-2 border-b border-[#16233B] pb-3">
             <CheckSquare className="h-5 w-5 text-[#38BDF8]" aria-hidden="true" />
-            <h2 className="text-lg font-bold text-white">Qué está implementado en Etapa 1</h2>
+            <h2 className="text-lg font-bold text-white">Qué está implementado en local</h2>
           </div>
           <ul className="space-y-2.5 text-sm text-slate-300">
-            <li>• Migraciones SQL de esquema y políticas RLS por rol en Supabase (sin service_role para operaciones normales).</li>
-            <li>• Creación, asignación, transición de estados, demoras, reclamos y cancelaciones con historial inmutable.</li>
-            <li>• Falla explícita en producción si falta configuración de Supabase (sin respaldo silencioso a archivos locales).</li>
-            <li>• Almacenamiento local conservado únicamente para desarrollo o pruebas aisladas.</li>
+            <li>• Etapa 1 (preparada): migraciones SQL 0001/0002 y políticas RLS sin service_role para flujos normales (aún pendiente de ejecución y prueba real en tu instancia de Supabase).</li>
+            <li>• Etapa 2 (implementada en local): consentimiento explícito del repartidor, ficha pública acotada a solicitantes con envío asignado y umbral mínimo de 5 entregas reales.</li>
+            <li>• Clima OpenWeather en servidor con atribución, caché TTL y estado explícito &ldquo;Clima no disponible&rdquo; si falta la clave.</li>
+            <li>• Flujo de envíos con transiciones validadas, demoras, reclamos y cancelaciones auditables.</li>
           </ul>
         </section>
 
         <section className="space-y-4 rounded-xl border border-[#16233B] bg-[#080F1D] p-6">
           <div className="flex items-center gap-2 border-b border-[#16233B] pb-3">
             <ShieldAlert className="h-5 w-5 text-amber-400" aria-hidden="true" />
-            <h2 className="text-lg font-bold text-white">Etapas siguientes y bloqueos verificados</h2>
+            <h2 className="text-lg font-bold text-white">Qué falta validar y decisiones tuyas</h2>
           </div>
           <ul className="space-y-2.5 text-sm text-slate-300">
             <li>
-              <strong className="text-white">Etapa 2 (Perfil público del repartidor):</strong>{' '}
-              tabla separada con consentimiento creada en migración; falta interfaz de gestión y
-              vista acotada en el detalle del envío.
+              <strong className="text-white">Verificación real en Supabase:</strong> ejecutar las
+              migraciones 0001, 0002 y 0003 en tu proyecto y probar Auth + RLS con los 4 roles antes
+              de usar con usuarios reales.
             </li>
             <li>
-              <strong className="text-white">Etapa 3 (Mapa Leaflet y Clima):</strong> los tiles
-              públicos de OpenStreetMap no sirven para operación comercial sin proveedor aprobado, y
-              el plan gratuito de Open-Meteo es solo no comercial.
+              <strong className="text-white">Clima (OpenWeather vs alternativas):</strong> OpenWeather
+              Free (Current + Forecast 5d/3h, hasta 60 req/min y 1M/mes) permite uso comercial con
+              atribución visible; Startup cuesta USD 40/mes; Open-Meteo comercial desde ~USD 29/mes.
             </li>
             <li>
-              <strong className="text-white">Etapa 4 (Asistente conversacional):</strong>{' '}
-              se integrará en servidor con respaldo al formulario manual.
+              <strong className="text-white">Mapa y tracking (desactivado):</strong> los tiles
+              públicos de OpenStreetMap no sirven para operación comercial. Requiere aprobar proveedor
+              pago (Stadia Maps desde USD 20/mes o MapTiler desde USD 30/mes) y pruebas en teléfonos
+              reales.
+            </li>
+            <li>
+              <strong className="text-white">Etapa 4 (Asistente de pedidos):</strong> pendiente para
+              después de validar Etapa 1 y 2.
             </li>
           </ul>
         </section>

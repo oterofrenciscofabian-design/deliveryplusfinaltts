@@ -2,6 +2,7 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import {
   canRoleTransitionOrder,
@@ -21,45 +22,68 @@ import {
   type WeatherReport,
 } from './src/domain/dispatch.ts';
 import {
+  buildPublicRiderProfile,
+  canEditRiderPublicProfile,
+  canViewRiderPublicProfile,
+  validateRiderPublicProfileInput,
+  type RiderPublicProfileRecord,
+  type RiderPublicProfileView,
+} from './src/domain/pilotPolicy.ts';
+import type { LiveWeatherPayload } from './src/domain/weather.ts';
+import {
   createUserScopedSupabaseClient,
   getServerPersistenceResolution,
 } from './src/infrastructure/supabaseServer.ts';
+import { getPilotLiveWeather } from './src/infrastructure/weatherService.ts';
 
 interface PilotStore {
   nextOrderSeq: number;
   profiles: PilotProfile[];
   orders: DeliveryOrder[];
   weatherReport: WeatherReport | null;
+  riderPublicProfiles?: Record<string, RiderPublicProfileRecord>;
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.join(DATA_DIR, 'pilot-store.json');
+export interface CreateAppServerOptions {
+  storePath?: string;
+  enableVite?: boolean;
+  weatherFetcher?: () => Promise<LiveWeatherPayload>;
+}
 
-function ensureStoreFile(): PilotStore {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+const DEFAULT_STORE_PATH = path.resolve(process.cwd(), 'data', 'pilot-store.json');
+
+function ensureStoreFile(storePath: string): PilotStore {
+  const dir = path.dirname(storePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
-  if (!fs.existsSync(STORE_PATH)) {
+  if (!fs.existsSync(storePath)) {
     const initial: PilotStore = {
       nextOrderSeq: 1,
       profiles: [],
       orders: [],
       weatherReport: null,
+      riderPublicProfiles: {},
     };
-    fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf8');
+    fs.writeFileSync(storePath, JSON.stringify(initial, null, 2), 'utf8');
     return initial;
   }
-  const raw = fs.readFileSync(STORE_PATH, 'utf8');
-  return JSON.parse(raw) as PilotStore;
+  const raw = fs.readFileSync(storePath, 'utf8');
+  const parsed = JSON.parse(raw) as PilotStore;
+  if (!parsed.riderPublicProfiles) {
+    parsed.riderPublicProfiles = {};
+  }
+  return parsed;
 }
 
-function saveStore(store: PilotStore): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+function saveStore(store: PilotStore, storePath: string): void {
+  const dir = path.dirname(storePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
   }
-  const tmpPath = `${STORE_PATH}.tmp`;
+  const tmpPath = `${storePath}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf8');
-  fs.renameSync(tmpPath, STORE_PATH);
+  fs.renameSync(tmpPath, storePath);
 }
 
 function parseRole(value: unknown): UserRole {
@@ -126,7 +150,58 @@ function mapSupabaseOrderRow(
   };
 }
 
-export async function createAppServer() {
+function countCompletedDeliveriesForRider(orders: DeliveryOrder[], riderProfileId: string): number {
+  return orders.filter(
+    (o) => o.assignedRiderId === riderProfileId && o.status === 'entregado'
+  ).length;
+}
+
+function buildLocalScopedRiderPublicProfiles(params: {
+  store: PilotStore;
+  actorRole: UserRole;
+  actorProfileId?: string;
+}): RiderPublicProfileView[] {
+  const { store, actorRole, actorProfileId } = params;
+  const records = store.riderPublicProfiles ?? {};
+  const result: RiderPublicProfileView[] = [];
+
+  for (const profile of store.profiles) {
+    if (profile.role !== 'repartidor' || !profile.active) continue;
+    const record = records[profile.id];
+    const publicConsent = record?.publicConsent ?? false;
+    const access = canViewRiderPublicProfile({
+      actorRole,
+      actorProfileId,
+      targetProfileId: profile.id,
+      publicConsent,
+      orders: store.orders,
+    });
+    if (!access.allowed) continue;
+
+    const isOwnerOrAdmin =
+      actorRole === 'admin' || (actorRole === 'repartidor' && actorProfileId === profile.id);
+    const view = buildPublicRiderProfile({
+      profile,
+      displayName: record?.displayName ?? profile.name,
+      photoUrl: record?.photoUrl ?? null,
+      publicConsent,
+      consentUpdatedAt: record?.consentUpdatedAt ?? null,
+      realCompletedDeliveries: countCompletedDeliveriesForRider(store.orders, profile.id),
+      allowDraftForOwner: isOwnerOrAdmin,
+    });
+    if (view) {
+      result.push(view);
+    }
+  }
+
+  return result;
+}
+
+export async function createAppServer(options: CreateAppServerOptions = {}) {
+  const storePath = options.storePath ?? DEFAULT_STORE_PATH;
+  const enableVite = options.enableVite ?? process.env.NODE_ENV !== 'production';
+  const weatherFetcher = options.weatherFetcher ?? getPilotLiveWeather;
+
   const app = express();
   app.use(express.json({ limit: '256kb' }));
 
@@ -179,7 +254,7 @@ export async function createAppServer() {
         return;
       }
 
-      const [profilesRes, ordersRes, eventsRes, weatherRes] = await Promise.all([
+      const [profilesRes, ordersRes, eventsRes, weatherRes, publicRidersRes] = await Promise.all([
         supabase.from('profiles').select('*').order('created_at', { ascending: true }),
         supabase.from('orders').select('*').order('created_at', { ascending: false }),
         supabase.from('order_events').select('*').order('timestamp', { ascending: true }),
@@ -188,6 +263,7 @@ export async function createAppServer() {
           .select('*')
           .order('observed_at', { ascending: false })
           .limit(1),
+        supabase.from('rider_public_profiles').select('*'),
       ]);
 
       if (profilesRes.error || ordersRes.error || eventsRes.error || weatherRes.error) {
@@ -227,6 +303,38 @@ export async function createAppServer() {
         return mapSupabaseOrderRow(r, eventsByOrder.get(String(r.id)) ?? []);
       });
 
+      const ownProfile = profiles.find((p) => p.role !== 'admin') ?? profiles[0] ?? null;
+      const riderPublicProfiles: RiderPublicProfileView[] = [];
+      for (const rawPublic of publicRidersRes.data ?? []) {
+        const r = rawPublic as Record<string, unknown>;
+        const profileId = String(r.profile_id);
+        const { data: countData } = await supabase.rpc('get_rider_completed_deliveries', {
+          p_profile_id: profileId,
+        });
+        const realCount = typeof countData === 'number' ? countData : 0;
+        const allowDraft =
+          ownProfile?.role === 'admin' ||
+          String(r.user_id) === authData.user.id;
+        const view = buildPublicRiderProfile({
+          profile: {
+            id: profileId,
+            name: String(r.display_name),
+            role: 'repartidor',
+            vehicle: (r.vehicle as VehicleType | undefined) ?? undefined,
+            rainGearReady: Boolean(r.rain_gear_ready),
+          },
+          displayName: String(r.display_name),
+          photoUrl: (r.photo_url as string | null) ?? null,
+          publicConsent: Boolean(r.public_consent),
+          consentUpdatedAt: (r.consent_updated_at as string | null) ?? null,
+          realCompletedDeliveries: realCount,
+          allowDraftForOwner: allowDraft,
+        });
+        if (view) {
+          riderPublicProfiles.push(view);
+        }
+      }
+
       const latestWeather = weatherRes.data?.[0] as Record<string, unknown> | undefined;
       const weatherReport: WeatherReport | null = latestWeather
         ? {
@@ -242,12 +350,13 @@ export async function createAppServer() {
         orders,
         metrics: computePilotMetrics(profiles, orders),
         weatherReport,
+        riderPublicProfiles,
       });
       return;
     }
 
     // Modo desarrollo local (solo cuando NODE_ENV !== 'production' y Supabase no está configurado)
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     const role = parseRole(req.query.role);
     const profileId =
       typeof req.query.profileId === 'string' && req.query.profileId.trim().length > 0
@@ -256,12 +365,18 @@ export async function createAppServer() {
 
     const visibleOrders = filterOrdersForRole(store.orders, role, profileId);
     const metrics = computePilotMetrics(store.profiles, store.orders);
+    const riderPublicProfiles = buildLocalScopedRiderPublicProfiles({
+      store,
+      actorRole: role,
+      actorProfileId: profileId,
+    });
 
     res.json({
       profiles: store.profiles,
       orders: visibleOrders,
       metrics,
       weatherReport: store.weatherReport,
+      riderPublicProfiles,
     });
   });
 
@@ -327,7 +442,7 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     const role = parseRole(body.role);
     const now = new Date().toISOString();
 
@@ -353,7 +468,7 @@ export async function createAppServer() {
     };
 
     store.profiles.push(profile);
-    saveStore(store);
+    saveStore(store, storePath);
     res.status(201).json({ profile });
   });
 
@@ -404,7 +519,7 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     const profile = store.profiles.find((p) => p.id === id);
     if (!profile) {
       res.status(404).json({ error: 'Perfil no encontrado.' });
@@ -420,8 +535,273 @@ export async function createAppServer() {
     if (typeof rainGearReady === 'boolean') {
       profile.rainGearReady = rainGearReady;
     }
-    saveStore(store);
+    saveStore(store, storePath);
     res.json({ profile });
+  });
+
+  app.get('/api/riders/:id/public-profile', async (req, res) => {
+    const { id } = req.params;
+    const resolution = getServerPersistenceResolution();
+
+    if (resolution.mode === 'supabase') {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Sesión requerida.' });
+        return;
+      }
+      const supabase = createUserScopedSupabaseClient(token);
+      const { data: authData, error: authErr } = await supabase.auth.getUser();
+      if (authErr || !authData.user) {
+        res.status(401).json({ error: 'Sesión inválida.' });
+        return;
+      }
+
+      const { data: row, error } = await supabase
+        .from('rider_public_profiles')
+        .select('profile_id, user_id, display_name, photo_url, vehicle, rain_gear_ready, public_consent, consent_updated_at')
+        .eq('profile_id', id)
+        .maybeSingle();
+
+      if (error) {
+        res.status(403).json({ error: error.message });
+        return;
+      }
+      if (!row) {
+        res.status(403).json({
+          error:
+            'Ficha pública no disponible: el repartidor no otorgó consentimiento o no tenés un envío asignado con él.',
+        });
+        return;
+      }
+
+      const { data: myProfile } = await supabase
+        .from('profiles')
+        .select('role')
+        .eq('user_id', authData.user.id)
+        .maybeSingle();
+      const allowDraft =
+        myProfile?.role === 'admin' || String(row.user_id) === authData.user.id;
+
+      const { data: countData } = await supabase.rpc('get_rider_completed_deliveries', {
+        p_profile_id: id,
+      });
+
+      const view = buildPublicRiderProfile({
+        profile: {
+          id: String(row.profile_id),
+          name: String(row.display_name),
+          role: 'repartidor',
+          vehicle: (row.vehicle as VehicleType | undefined) ?? undefined,
+          rainGearReady: Boolean(row.rain_gear_ready),
+        },
+        displayName: String(row.display_name),
+        photoUrl: (row.photo_url as string | null) ?? null,
+        publicConsent: Boolean(row.public_consent),
+        consentUpdatedAt: (row.consent_updated_at as string | null) ?? null,
+        realCompletedDeliveries: typeof countData === 'number' ? countData : 0,
+        allowDraftForOwner: allowDraft,
+      });
+
+      if (!view) {
+        res.status(403).json({ error: 'El repartidor no autorizó su ficha pública.' });
+        return;
+      }
+
+      res.json({ publicProfile: view });
+      return;
+    }
+
+    const store = ensureStoreFile(storePath);
+    const target = store.profiles.find((p) => p.id === id && p.role === 'repartidor');
+    if (!target) {
+      res.status(404).json({ error: 'Repartidor no encontrado.' });
+      return;
+    }
+
+    const actorRole = parseRole(req.query.role ?? req.header('x-pilot-role'));
+    const actorProfileId =
+      typeof req.query.profileId === 'string' && req.query.profileId.trim().length > 0
+        ? req.query.profileId.trim()
+        : req.header('x-pilot-profile-id')?.trim() || undefined;
+
+    const record = store.riderPublicProfiles?.[id];
+    const publicConsent = record?.publicConsent ?? false;
+    const access = canViewRiderPublicProfile({
+      actorRole,
+      actorProfileId,
+      targetProfileId: id,
+      publicConsent,
+      orders: store.orders,
+    });
+
+    if (!access.allowed) {
+      res.status(403).json({ error: access.reason ?? 'Acceso denegado.' });
+      return;
+    }
+
+    const allowDraft =
+      actorRole === 'admin' || (actorRole === 'repartidor' && actorProfileId === id);
+    const view = buildPublicRiderProfile({
+      profile: target,
+      displayName: record?.displayName ?? target.name,
+      photoUrl: record?.photoUrl ?? null,
+      publicConsent,
+      consentUpdatedAt: record?.consentUpdatedAt ?? null,
+      realCompletedDeliveries: countCompletedDeliveriesForRider(store.orders, id),
+      allowDraftForOwner: allowDraft,
+    });
+
+    if (!view) {
+      res.status(403).json({ error: 'El repartidor no autorizó su ficha pública.' });
+      return;
+    }
+
+    res.json({ publicProfile: view });
+  });
+
+  app.put('/api/riders/:id/public-profile', async (req, res) => {
+    const { id } = req.params;
+    const body = req.body ?? {};
+    const validation = validateRiderPublicProfileInput(body);
+    if (!validation.valid || !validation.normalized) {
+      res.status(400).json({ error: validation.errors.join(' ') });
+      return;
+    }
+
+    const { displayName, photoUrl, publicConsent } = validation.normalized;
+    const resolution = getServerPersistenceResolution();
+
+    if (resolution.mode === 'supabase') {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Sesión requerida.' });
+        return;
+      }
+      const supabase = createUserScopedSupabaseClient(token);
+      const { data: authData, error: authErr } = await supabase.auth.getUser();
+      if (authErr || !authData.user) {
+        res.status(401).json({ error: 'Sesión inválida.' });
+        return;
+      }
+
+      const [myProfRes, targetProfRes] = await Promise.all([
+        supabase.from('profiles').select('*').eq('user_id', authData.user.id).maybeSingle(),
+        supabase.from('profiles').select('*').eq('id', id).maybeSingle(),
+      ]);
+
+      if (myProfRes.error || !myProfRes.data) {
+        res.status(403).json({ error: 'Perfil autenticado no encontrado.' });
+        return;
+      }
+      if (targetProfRes.error || !targetProfRes.data) {
+        res.status(403).json({ error: 'Sin permiso para editar esta ficha o perfil inexistente.' });
+        return;
+      }
+
+      const actorProfile = mapSupabaseProfileRow(myProfRes.data as Record<string, unknown>);
+      const targetProfile = mapSupabaseProfileRow(targetProfRes.data as Record<string, unknown>);
+      const authz = canEditRiderPublicProfile({
+        actorRole: actorProfile.role,
+        actorProfileId: actorProfile.id,
+        targetProfile,
+      });
+
+      if (!authz.allowed) {
+        res.status(403).json({ error: authz.reason });
+        return;
+      }
+
+      const { data: upserted, error: upsertErr } = await supabase
+        .from('rider_public_profiles')
+        .upsert(
+          {
+            profile_id: targetProfile.id,
+            user_id: targetProfRes.data.user_id,
+            display_name: displayName,
+            photo_url: photoUrl,
+            vehicle: targetProfile.vehicle ?? null,
+            rain_gear_ready: Boolean(targetProfile.rainGearReady),
+            public_consent: publicConsent,
+          },
+          { onConflict: 'profile_id' }
+        )
+        .select('*')
+        .single();
+
+      if (upsertErr || !upserted) {
+        res.status(403).json({ error: upsertErr?.message ?? 'No se pudo guardar el consentimiento.' });
+        return;
+      }
+
+      const { data: countData } = await supabase.rpc('get_rider_completed_deliveries', {
+        p_profile_id: id,
+      });
+
+      const view = buildPublicRiderProfile({
+        profile: targetProfile,
+        displayName: String(upserted.display_name),
+        photoUrl: (upserted.photo_url as string | null) ?? null,
+        publicConsent: Boolean(upserted.public_consent),
+        consentUpdatedAt: (upserted.consent_updated_at as string | null) ?? null,
+        realCompletedDeliveries: typeof countData === 'number' ? countData : 0,
+        allowDraftForOwner: true,
+      });
+
+      res.json({ publicProfile: view });
+      return;
+    }
+
+    const store = ensureStoreFile(storePath);
+    const target = store.profiles.find((p) => p.id === id);
+    if (!target) {
+      res.status(404).json({ error: 'Perfil no encontrado.' });
+      return;
+    }
+
+    const actorRole = parseRole(body.actorRole);
+    const actorProfileId =
+      typeof body.actorProfileId === 'string' && body.actorProfileId.trim().length > 0
+        ? body.actorProfileId.trim()
+        : undefined;
+
+    const authz = canEditRiderPublicProfile({
+      actorRole,
+      actorProfileId,
+      targetProfile: target,
+    });
+    if (!authz.allowed) {
+      res.status(403).json({ error: authz.reason });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const prev = store.riderPublicProfiles?.[id];
+    const consentChanged = !prev || prev.publicConsent !== publicConsent;
+    if (!store.riderPublicProfiles) {
+      store.riderPublicProfiles = {};
+    }
+
+    store.riderPublicProfiles[id] = {
+      profileId: id,
+      displayName,
+      photoUrl,
+      publicConsent,
+      consentUpdatedAt: consentChanged ? now : prev.consentUpdatedAt,
+      updatedAt: now,
+    };
+    saveStore(store, storePath);
+
+    const view = buildPublicRiderProfile({
+      profile: target,
+      displayName,
+      photoUrl,
+      publicConsent,
+      consentUpdatedAt: store.riderPublicProfiles[id].consentUpdatedAt,
+      realCompletedDeliveries: countCompletedDeliveriesForRider(store.orders, id),
+      allowDraftForOwner: true,
+    });
+
+    res.json({ publicProfile: view });
   });
 
   app.delete('/api/profiles/:id', async (req, res) => {
@@ -435,7 +815,7 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     const idx = store.profiles.findIndex((p) => p.id === id);
     if (idx === -1) {
       res.status(404).json({ error: 'Perfil no encontrado.' });
@@ -455,7 +835,10 @@ export async function createAppServer() {
     }
 
     store.profiles.splice(idx, 1);
-    saveStore(store);
+    if (store.riderPublicProfiles && store.riderPublicProfiles[id]) {
+      delete store.riderPublicProfiles[id];
+    }
+    saveStore(store, storePath);
     res.json({ ok: true });
   });
 
@@ -559,7 +942,7 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     const requester = store.profiles.find((p) => p.id === body.requesterId);
     if (!requester) {
       res.status(404).json({ error: 'El comercio o emprendedor solicitante no existe.' });
@@ -612,7 +995,7 @@ export async function createAppServer() {
     };
 
     store.orders.unshift(order);
-    saveStore(store);
+    saveStore(store, storePath);
     res.status(201).json({ order });
   });
 
@@ -700,7 +1083,7 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     const order = store.orders.find((o) => o.id === id);
     if (!order) {
       res.status(404).json({ error: 'Envío no encontrado.' });
@@ -739,7 +1122,7 @@ export async function createAppServer() {
           : `Asignado a ${rider.name} (${rider.vehicle ?? 'repartidor'}).`,
     });
 
-    saveStore(store);
+    saveStore(store, storePath);
     res.json({ order });
   });
 
@@ -837,7 +1220,7 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     const order = store.orders.find((o) => o.id === id);
     if (!order) {
       res.status(404).json({ error: 'Envío no encontrado.' });
@@ -891,8 +1274,13 @@ export async function createAppServer() {
           : `Estado actualizado de ${prevStatus} a ${toStatus}.`,
     });
 
-    saveStore(store);
+    saveStore(store, storePath);
     res.json({ order });
+  });
+
+  app.get('/api/weather', async (_req, res) => {
+    const liveWeather = await weatherFetcher();
+    res.json(liveWeather);
   });
 
   app.post('/api/weather', async (req, res) => {
@@ -949,14 +1337,14 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     store.weatherReport = {
       condition: condition as WeatherCondition,
       note: typeof note === 'string' ? note.trim() : '',
       updatedAt: new Date().toISOString(),
       updatedBy: typeof actorName === 'string' && actorName.trim() ? actorName.trim() : 'Operación',
     };
-    saveStore(store);
+    saveStore(store, storePath);
     res.json({ weatherReport: store.weatherReport });
   });
 
@@ -969,7 +1357,7 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     const alreadySeeded = store.profiles.some((p) => p.isSandboxTest);
     if (alreadySeeded) {
       res.json({ ok: true, message: 'Los datos de prueba aislados ya están cargados.' });
@@ -1122,7 +1510,7 @@ export async function createAppServer() {
 
     store.profiles.push(...testProfiles);
     store.orders.unshift(...testOrders);
-    saveStore(store);
+    saveStore(store, storePath);
     res.status(201).json({ ok: true });
   });
 
@@ -1135,36 +1523,44 @@ export async function createAppServer() {
       return;
     }
 
-    const store = ensureStoreFile();
+    const store = ensureStoreFile(storePath);
     store.profiles = store.profiles.filter((p) => !p.isSandboxTest);
     store.orders = store.orders.filter((o) => !o.isSandboxTest);
-    saveStore(store);
+    saveStore(store, storePath);
     res.json({ ok: true });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  if (enableVite) {
+    if (process.env.NODE_ENV !== 'production') {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
   return app;
 }
 
-const port = Number(process.env.PORT ?? 3000);
-createAppServer().then((app) => {
-  app.listen(port, '0.0.0.0', () => {
-    const resolution = getServerPersistenceResolution();
-    console.log(
-      `Delivery Plus escuchando en http://0.0.0.0:${port} (modo: ${resolution.mode})`
-    );
+const isMainEntry =
+  typeof process.argv[1] === 'string' &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isMainEntry) {
+  const port = Number(process.env.PORT ?? 3000);
+  createAppServer().then((app) => {
+    app.listen(port, '0.0.0.0', () => {
+      const resolution = getServerPersistenceResolution();
+      console.log(
+        `Delivery Plus escuchando en http://0.0.0.0:${port} (modo: ${resolution.mode})`
+      );
+    });
   });
-});
+}

@@ -10,7 +10,8 @@ import type {
   WeatherCondition,
   WeatherReport,
 } from '../domain/dispatch';
-import type { PersistenceMode } from '../domain/pilotPolicy';
+import type { PersistenceMode, RiderPublicProfileView } from '../domain/pilotPolicy';
+import type { LiveWeatherPayload } from '../domain/weather';
 import { getBrowserSupabaseClient } from '../infrastructure/supabaseClient';
 
 export interface ConfigStatusResponse {
@@ -24,6 +25,7 @@ export interface PilotStateResponse {
   orders: DeliveryOrder[];
   metrics: PilotMetrics;
   weatherReport: WeatherReport | null;
+  riderPublicProfiles: RiderPublicProfileView[];
 }
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
@@ -106,6 +108,42 @@ export async function updateRiderAvailability(
   return handleJson<{ profile: PilotProfile }>(res);
 }
 
+export async function fetchRiderPublicProfile(
+  riderId: string,
+  actorRole: UserRole,
+  actorProfileId?: string
+): Promise<{ publicProfile: RiderPublicProfileView }> {
+  const params = new URLSearchParams({ role: actorRole });
+  if (actorProfileId) {
+    params.set('profileId', actorProfileId);
+  }
+  const headers = await getAuthHeaders();
+  const res = await fetch(
+    `/api/riders/${encodeURIComponent(riderId)}/public-profile?${params.toString()}`,
+    { headers }
+  );
+  return handleJson<{ publicProfile: RiderPublicProfileView }>(res);
+}
+
+export async function upsertRiderPublicProfile(
+  riderId: string,
+  payload: {
+    displayName: string;
+    photoUrl: string | null;
+    publicConsent: boolean;
+    actorRole: UserRole;
+    actorProfileId?: string;
+  }
+): Promise<{ publicProfile: RiderPublicProfileView }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch(`/api/riders/${encodeURIComponent(riderId)}/public-profile`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  return handleJson<{ publicProfile: RiderPublicProfileView }>(res);
+}
+
 export async function deleteProfile(profileId: string): Promise<{ ok: boolean }> {
   const headers = await getAuthHeaders();
   const res = await fetch(`/api/profiles/${encodeURIComponent(profileId)}`, {
@@ -164,6 +202,12 @@ export async function transitionOrder(
     body: JSON.stringify(payload),
   });
   return handleJson<{ order: DeliveryOrder }>(res);
+}
+
+export async function fetchLiveWeather(): Promise<LiveWeatherPayload> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/weather', { headers });
+  return handleJson<LiveWeatherPayload>(res);
 }
 
 export async function updateWeatherReport(payload: {

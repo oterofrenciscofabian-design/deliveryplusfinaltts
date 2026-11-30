@@ -13,6 +13,7 @@ import {
   STATUS_LABELS,
   WEATHER_LABELS,
   ROLE_LABELS,
+  VEHICLE_LABELS,
   canRoleTransitionOrder,
   formatLocalDateTime,
   recommendBestRider,
@@ -21,12 +22,14 @@ import {
   type PilotProfile,
   type UserRole,
 } from '../domain/dispatch';
+import type { RiderPublicProfileView } from '../domain/pilotPolicy';
 
 interface OrderDetailPanelProps {
   order: DeliveryOrder | null;
   activeRole: UserRole;
   activeProfile: PilotProfile | null;
   profiles: PilotProfile[];
+  riderPublicProfiles: RiderPublicProfileView[];
   onAssign: (orderId: string, riderId: string) => Promise<void>;
   onTransition: (
     orderId: string,
@@ -41,6 +44,7 @@ export function OrderDetailPanel({
   activeRole,
   activeProfile,
   profiles,
+  riderPublicProfiles,
   onAssign,
   onTransition,
 }: OrderDetailPanelProps) {
@@ -184,6 +188,49 @@ export function OrderDetailPanel({
             </strong>
           </span>
         </div>
+
+        {order.assignedRiderId && (
+          <div className="border-t border-[#132038] pt-3" data-testid="assigned-rider-public-card">
+            {(() => {
+              const scopedCard = riderPublicProfiles.find(
+                (rp) => rp.profileId === order.assignedRiderId && rp.publicConsent
+              );
+              if (!scopedCard) {
+                return (
+                  <p className="text-xs text-slate-400">
+                    Ficha pública del repartidor no visible (sin consentimiento público activo).
+                  </p>
+                );
+              }
+              return (
+                <div className="flex items-center gap-3">
+                  {scopedCard.photoUrl ? (
+                    <img
+                      src={scopedCard.photoUrl}
+                      alt={`Foto pública de ${scopedCard.displayName}`}
+                      referrerPolicy="no-referrer"
+                      className="h-9 w-9 rounded-lg border border-[#1E3356] object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[#1E3356] bg-[#0B1528] text-xs font-semibold text-[#38BDF8]">
+                      {scopedCard.displayName.slice(0, 2).toUpperCase()}
+                    </div>
+                  )}
+                  <div className="min-w-0 text-xs">
+                    <p className="font-medium text-white">
+                      Ficha autorizada: {scopedCard.displayName}
+                    </p>
+                    <p className="text-slate-400">
+                      {scopedCard.vehicle ? VEHICLE_LABELS[scopedCard.vehicle] : 'Vehículo sin definir'}{' '}
+                      · {scopedCard.rainGearReady ? 'Con equipo de lluvia' : 'Sin equipo de lluvia'} ·{' '}
+                      {scopedCard.statsNotice}
+                    </p>
+                  </div>
+                </div>
+              );
+            })()}
+          </div>
+        )}
       </dl>
 
       {actionError && (

@@ -1,9 +1,8 @@
 import { useMemo, useState } from 'react';
-import { CloudRain, Search, Sun, CloudLightning, RefreshCw, Plus } from 'lucide-react';
+import { Search, RefreshCw, Plus } from 'lucide-react';
 import {
   ROLE_LABELS,
   STATUS_LABELS,
-  WEATHER_LABELS,
   formatLocalDateTime,
   type DeliveryOrder,
   type OrderStatus,
@@ -12,7 +11,11 @@ import {
   type WeatherCondition,
   type WeatherReport,
 } from '../domain/dispatch';
+import type { RiderPublicProfileView } from '../domain/pilotPolicy';
+import type { LiveWeatherPayload } from '../domain/weather';
 import { OrderDetailPanel } from './OrderDetailPanel';
+import { WeatherPanel } from './WeatherPanel';
+import { MapModuleCard } from './MapModuleCard';
 
 type StatusFilter = 'todos' | 'pendientes' | 'en_curso' | 'entregados' | 'incidentes';
 
@@ -22,11 +25,16 @@ interface OperationsWorkspaceProps {
   activeProfileId: string;
   onChangeRole: (role: UserRole, profileId?: string) => void;
   profiles: PilotProfile[];
+  riderPublicProfiles: RiderPublicProfileView[];
   orders: DeliveryOrder[];
   weatherReport: WeatherReport | null;
+  liveWeather: LiveWeatherPayload | null;
+  liveWeatherLoading: boolean;
+  liveWeatherError: string | null;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  onRefreshLiveWeather: () => void;
   onOpenCreateOrder: () => void;
   onGoToProfiles: () => void;
   onAssignOrder: (orderId: string, riderId: string) => Promise<void>;
@@ -46,11 +54,16 @@ export function OperationsWorkspace({
   activeProfileId,
   onChangeRole,
   profiles,
+  riderPublicProfiles,
   orders,
   weatherReport,
+  liveWeather,
+  liveWeatherLoading,
+  liveWeatherError,
   loading,
   error,
   onRetry,
+  onRefreshLiveWeather,
   onOpenCreateOrder,
   onGoToProfiles,
   onAssignOrder,
@@ -61,8 +74,6 @@ export function OperationsWorkspace({
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('todos');
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
-  const [weatherNote, setWeatherNote] = useState('');
-  const [savingWeather, setSavingWeather] = useState(false);
 
   const profilesForRole = useMemo(
     () => profiles.filter((p) => p.role === activeRole && p.active),
@@ -108,15 +119,6 @@ export function OperationsWorkspace({
     orders.find((o) => o.id === selectedOrderId) ??
     filteredOrders[0] ??
     null;
-
-  async function handleWeatherChange(condition: WeatherCondition) {
-    setSavingWeather(true);
-    try {
-      await onUpdateWeather(condition, weatherNote.trim());
-    } finally {
-      setSavingWeather(false);
-    }
-  }
 
   return (
     <div className="mx-auto max-w-7xl space-y-6 px-4 py-8 sm:px-6 lg:px-8">
@@ -187,64 +189,16 @@ export function OperationsWorkspace({
         )}
       </div>
 
-      {/* Franja de clima declarado en zona (sin datos meteorológicos inventados) */}
-      <div className="flex flex-col justify-between gap-4 rounded-xl border border-[#16233B] bg-[#080F1D] p-4 sm:flex-row sm:items-center">
-        <div className="flex items-start gap-3">
-          {weatherReport?.condition === 'tormenta' ? (
-            <CloudLightning className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" aria-hidden="true" />
-          ) : weatherReport?.condition === 'lluvia_ligera' ? (
-            <CloudRain className="mt-0.5 h-5 w-5 shrink-0 text-[#38BDF8]" aria-hidden="true" />
-          ) : (
-            <Sun className="mt-0.5 h-5 w-5 shrink-0 text-slate-300" aria-hidden="true" />
-          )}
-          <div>
-            <p className="text-sm font-medium text-white">
-              Clima declarado en Villa Cabello:{' '}
-              <span className="text-[#38BDF8]">
-                {weatherReport ? WEATHER_LABELS[weatherReport.condition] : 'Sin reporte aún'}
-              </span>
-            </p>
-            <p className="mt-0.5 text-xs text-slate-400">
-              {weatherReport
-                ? `Última actualización: ${formatLocalDateTime(weatherReport.updatedAt)} · ${
-                    weatherReport.note || 'Sin observación adicional'
-                  }`
-                : 'Todavía no se registró condición climática manual. Se asume despejado al crear envíos.'}
-            </p>
-          </div>
-        </div>
-
-        {activeRole === 'admin' && (
-          <div className="flex flex-wrap items-center gap-2">
-            <label htmlFor="weather-note-input" className="sr-only">
-              Nota operativa del clima
-            </label>
-            <input
-              id="weather-note-input"
-              type="text"
-              value={weatherNote}
-              onChange={(e) => setWeatherNote(e.target.value)}
-              placeholder="Ej: Capas listas en base"
-              className="w-44 rounded-lg border border-[#1E3356] bg-[#050A14] px-3 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-[#38BDF8] focus:outline-none"
-            />
-            {(['despejado', 'lluvia_ligera', 'tormenta'] as WeatherCondition[]).map((cond) => (
-              <button
-                key={cond}
-                type="button"
-                disabled={savingWeather}
-                onClick={() => handleWeatherChange(cond)}
-                className={`cursor-pointer whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                  weatherReport?.condition === cond
-                    ? 'border-[#38BDF8] bg-[#0F2442] text-white'
-                    : 'border-[#1E3356] bg-[#050A14] text-slate-300 hover:text-white'
-                }`}
-              >
-                {WEATHER_LABELS[cond]}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
+      {/* Módulo de clima (OpenWeather observado + pronóstico + sugerencia operativa separada + criterio manual) */}
+      <WeatherPanel
+        liveWeather={liveWeather}
+        liveWeatherLoading={liveWeatherLoading}
+        liveWeatherError={liveWeatherError}
+        manualWeatherReport={weatherReport}
+        activeRole={activeRole}
+        onRefreshLiveWeather={onRefreshLiveWeather}
+        onUpdateManualWeather={onUpdateWeather}
+      />
 
       {/* Estado de error de red explícito (nunca lista vacía silenciosa) */}
       {error && (
@@ -442,11 +396,15 @@ export function OperationsWorkspace({
             activeRole={activeRole}
             activeProfile={activeProfile}
             profiles={profiles}
+            riderPublicProfiles={riderPublicProfiles}
             onAssign={onAssignOrder}
             onTransition={onTransitionOrder}
           />
         </div>
       </div>
+
+      {/* Estado desactivado del mapa hasta aprobación de proveedor de tiles */}
+      <MapModuleCard />
     </div>
   );
 }
