@@ -1,22 +1,35 @@
 import { Plus } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
+import type { UserRole } from '../domain/dispatch';
 
-export type AppSection = 'inicio' | 'operacion' | 'perfiles' | 'piloto';
+export type AppSection = 'inicio' | 'operacion' | 'perfiles' | 'piloto' | 'tts_lab';
 
 interface TopNavProps {
   activeSection: AppSection;
+  activeRole?: UserRole;
+  showTtsLab?: boolean;
   onNavigate: (section: AppSection) => void;
   onOpenCreateOrder: () => void;
 }
 
-const NAV_ITEMS: { id: AppSection; label: string }[] = [
+const BASE_NAV_ITEMS: { id: AppSection; label: string; adminOnly?: boolean }[] = [
   { id: 'inicio', label: 'Inicio' },
   { id: 'operacion', label: 'Operación' },
   { id: 'perfiles', label: 'Perfiles' },
   { id: 'piloto', label: 'Piloto' },
+  { id: 'tts_lab', label: 'Lab Voz', adminOnly: true },
 ];
 
-export function TopNav({ activeSection, onNavigate, onOpenCreateOrder }: TopNavProps) {
+export function TopNav({
+  activeSection,
+  activeRole = 'admin',
+  showTtsLab,
+  onNavigate,
+  onOpenCreateOrder,
+}: TopNavProps) {
+  const allowTtsLab = showTtsLab ?? activeRole === 'admin';
+  const navItems = BASE_NAV_ITEMS.filter((item) => !item.adminOnly || allowTtsLab);
+
   return (
     <header className="sticky top-0 z-30 border-b border-[#16233B] bg-[#05070B]/95 backdrop-blur-md">
       <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-2.5 sm:gap-8 sm:px-6 sm:py-3 lg:px-8">
@@ -30,9 +43,9 @@ export function TopNav({ activeSection, onNavigate, onOpenCreateOrder }: TopNavP
           <BrandLogo size="md" />
         </button>
 
-        {/* Zona 2: 4 enlaces simples de una línea */}
+        {/* Zona 2: Enlaces simples de una línea */}
         <nav aria-label="Navegación principal" className="hidden md:flex items-center gap-7">
-          {NAV_ITEMS.map((item) => {
+          {navItems.map((item) => {
             const isActive = activeSection === item.id;
             return (
               <button
@@ -64,19 +77,19 @@ export function TopNav({ activeSection, onNavigate, onOpenCreateOrder }: TopNavP
         </div>
       </div>
 
-      {/* Navegación móvil compacta (respetando límite <= 15% altura móvil) */}
+      {/* Navegación móvil compacta */}
       <nav
         aria-label="Navegación móvil"
         className="flex md:hidden items-center justify-around border-t border-[#16233B] bg-[#070C16] px-2 py-1.5"
       >
-        {NAV_ITEMS.map((item) => {
+        {navItems.map((item) => {
           const isActive = activeSection === item.id;
           return (
             <button
               key={item.id}
               type="button"
               onClick={() => onNavigate(item.id)}
-              className={`cursor-pointer whitespace-nowrap shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+              className={`cursor-pointer whitespace-nowrap shrink-0 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors ${
                 isActive ? 'bg-[#0F1E38] text-[#38BDF8]' : 'text-slate-400 hover:text-white'
               }`}
             >

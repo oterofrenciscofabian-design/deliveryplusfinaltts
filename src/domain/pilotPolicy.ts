@@ -327,3 +327,177 @@ export function classifyLocationFreshness(params: {
     label: ageSeconds < 15 ? 'Señal en vivo (recién recibida)' : `Señal en vivo (hace ${ageSeconds} s)`,
   };
 }
+
+export const ACTIVE_TRACKING_ORDER_STATUSES = [
+  'asignado',
+  'en_camino_retiro',
+  'retirado',
+  'en_camino_entrega',
+] as const;
+
+export interface RiderLocationRecord {
+  riderProfileId: string;
+  activeOrderId: string | null;
+  lat: number;
+  lng: number;
+  accuracyMeters: number | null;
+  trackingActive: boolean;
+  permissionState: 'granted' | 'denied' | 'unavailable';
+  recordedAt: string;
+}
+
+export interface RiderLocationView extends RiderLocationRecord {
+  riderName: string;
+  vehicle: VehicleType | null;
+  activeOrderCode: string | null;
+  freshness: LocationFreshnessResult;
+}
+
+export function validateRiderLocationInput(input: {
+  lat?: unknown;
+  lng?: unknown;
+  accuracyMeters?: unknown;
+  trackingActive?: unknown;
+  permissionState?: unknown;
+  activeOrderId?: unknown;
+}): {
+  valid: boolean;
+  errors: string[];
+  normalized?: {
+    lat: number;
+    lng: number;
+    accuracyMeters: number | null;
+    trackingActive: boolean;
+    permissionState: 'granted' | 'denied' | 'unavailable';
+    activeOrderId: string | null;
+  };
+} {
+  const errors: string[] = [];
+  const permissionState =
+    input.permissionState === 'granted' ||
+    input.permissionState === 'denied' ||
+    input.permissionState === 'unavailable'
+      ? input.permissionState
+      : null;
+
+  if (!permissionState) {
+    errors.push('Indicá un estado válido del permiso de ubicación (granted, denied o unavailable).');
+  }
+
+  if (typeof input.trackingActive !== 'boolean') {
+    errors.push('Indicá explícitamente si el seguimiento está activo o apagado.');
+  }
+
+  const trackingActive = Boolean(input.trackingActive) && permissionState === 'granted';
+
+  let lat = 0;
+  let lng = 0;
+  if (trackingActive) {
+    if (typeof input.lat !== 'number' || !Number.isFinite(input.lat) || input.lat < -90 || input.lat > 90) {
+      errors.push('Latitud inválida para registrar ubicación.');
+    } else {
+      lat = input.lat;
+    }
+    if (typeof input.lng !== 'number' || !Number.isFinite(input.lng) || input.lng < -180 || input.lng > 180) {
+      errors.push('Longitud inválida para registrar ubicación.');
+    } else {
+      lng = input.lng;
+    }
+  } else {
+    lat =
+      typeof input.lat === 'number' && Number.isFinite(input.lat) && input.lat >= -90 && input.lat <= 90
+        ? input.lat
+        : 0;
+    lng =
+      typeof input.lng === 'number' && Number.isFinite(input.lng) && input.lng >= -180 && input.lng <= 180
+        ? input.lng
+        : 0;
+  }
+
+  let accuracyMeters: number | null = null;
+  if (input.accuracyMeters !== undefined && input.accuracyMeters !== null) {
+    if (
+      typeof input.accuracyMeters !== 'number' ||
+      !Number.isFinite(input.accuracyMeters) ||
+      input.accuracyMeters < 0
+    ) {
+      errors.push('La precisión en metros debe ser un número positivo.');
+    } else {
+      accuracyMeters = Math.round(input.accuracyMeters);
+    }
+  }
+
+  const activeOrderId =
+    typeof input.activeOrderId === 'string' && input.activeOrderId.trim().length > 0
+      ? input.activeOrderId.trim()
+      : null;
+
+  if (errors.length > 0 || !permissionState) {
+    return { valid: false, errors };
+  }
+
+  return {
+    valid: true,
+    errors: [],
+    normalized: {
+      lat,
+      lng,
+      accuracyMeters,
+      trackingActive,
+      permissionState,
+      activeOrderId,
+    },
+  };
+}
+
+export function canViewRiderLocation(params: {
+  actorRole: UserRole;
+  actorProfileId?: string;
+  location: Pick<RiderLocationRecord, 'riderProfileId' | 'activeOrderId' | 'trackingActive'>;
+  orders: Pick<DeliveryOrder, 'id' | 'requesterId' | 'assignedRiderId' | 'status'>[];
+}): { allowed: boolean; reason?: string } {
+  const { actorRole, actorProfileId, location, orders } = params;
+
+  if (actorRole === 'admin') {
+    return { allowed: true };
+  }
+
+  if (actorRole === 'repartidor') {
+    if (actorProfileId && actorProfileId === location.riderProfileId) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason: 'Un repartidor no puede ver la ubicación de otros repartidores.',
+    };
+  }
+
+  if (actorRole === 'comercio' || actorRole === 'emprendedor') {
+    if (!location.trackingActive || !location.activeOrderId || !actorProfileId) {
+      return {
+        allowed: false,
+        reason: 'La ubicación solo es visible durante un envío activo asignado.',
+      };
+    }
+
+    const matchingOrder = orders.find(
+      (o) =>
+        o.id === location.activeOrderId &&
+        o.requesterId === actorProfileId &&
+        o.assignedRiderId === location.riderProfileId &&
+        (ACTIVE_TRACKING_ORDER_STATUSES as readonly string[]).includes(o.status)
+    );
+
+    if (!matchingOrder) {
+      return {
+        allowed: false,
+        reason: 'Solo podés ver la ubicación del repartidor mientras tu envío esté en curso.',
+      };
+    }
+
+    return { allowed: true };
+  }
+
+  return { allowed: false, reason: 'Rol sin permisos para consultar ubicaciones.' };
+}
+

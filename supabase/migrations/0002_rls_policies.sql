@@ -18,24 +18,33 @@ as $$
   select role from public.profiles where user_id = auth.uid() and active = true limit 1;
 $$;
 
--- Evitar que un usuario cambie su propio rol o se auto-asigne admin
+-- Evitar que un usuario cambie su propio rol o se auto-asigne admin desde el cliente
 create or replace function public.prevent_role_self_escalation()
 returns trigger
 language plpgsql
-security definer
 set search_path = public
 as $$
+declare
+  is_sql_console boolean := (
+    current_user in ('postgres', 'supabase_admin')
+    and auth.uid() is null
+    and coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), '') = ''
+  );
 begin
   if tg_op = 'INSERT' then
-    -- En auto-registro no se permite crear rol admin desde el cliente (admin se asigna desde consola SQL/operación privilegiada)
-    if new.role = 'admin' and coalesce(public.current_user_role(), '') <> 'admin' then
+    -- En auto-registro no se permite crear rol admin desde el cliente (admin solo desde SQL Editor o por otro admin)
+    if new.role = 'admin'
+       and not is_sql_console
+       and coalesce(public.current_user_role(), '') <> 'admin' then
       raise exception 'No está permitido auto-asignarse rol de operación/administración.';
     end if;
     return new;
   end if;
 
   if tg_op = 'UPDATE' then
-    if new.role <> old.role and coalesce(public.current_user_role(), '') <> 'admin' then
+    if new.role <> old.role
+       and not is_sql_console
+       and coalesce(public.current_user_role(), '') <> 'admin' then
       raise exception 'Solo administración puede modificar el rol de un perfil.';
     end if;
     new.updated_at := now();
@@ -65,6 +74,23 @@ begin
   actor_role := coalesce(public.current_user_role(), '');
   new.updated_at := now();
 
+  if new.id is distinct from old.id
+     or new.code is distinct from old.code
+     or new.requester_profile_id is distinct from old.requester_profile_id
+     or new.requester_user_id is distinct from old.requester_user_id
+     or new.created_at is distinct from old.created_at then
+    raise exception 'No está permitido modificar el código ni el solicitante original de un envío.';
+  end if;
+
+  if actor_role <> 'admin' then
+    -- Solo admin puede asignar o reasignar repartidor (incluso sin cambiar el estado)
+    if new.assigned_rider_profile_id is distinct from old.assigned_rider_profile_id
+       or new.assigned_rider_user_id is distinct from old.assigned_rider_user_id
+       or new.assigned_rider_name is distinct from old.assigned_rider_name then
+      raise exception 'Solo Operación puede asignar o reasignar repartidores.';
+    end if;
+  end if;
+
   if new.status = old.status then
     return new;
   end if;
@@ -86,13 +112,6 @@ begin
 
   if new.status in ('cancelado', 'con_reclamo') and char_length(trim(coalesce(new.incident_reason, ''))) < 4 then
     raise exception 'Cancelación o reclamo requiere un motivo explícito (al menos 4 caracteres).';
-  end if;
-
-  if actor_role <> 'admin' then
-    -- Solo admin puede asignar o reasignar repartidor
-    if new.assigned_rider_profile_id is distinct from old.assigned_rider_profile_id then
-      raise exception 'Solo Operación puede asignar o reasignar repartidores.';
-    end if;
   end if;
 
   return new;

@@ -5,6 +5,7 @@ import {
   Clock,
   MapPin,
   Package,
+  Radio,
   Truck,
   UserCheck,
   XCircle,
@@ -22,7 +23,7 @@ import {
   type PilotProfile,
   type UserRole,
 } from '../domain/dispatch';
-import type { RiderPublicProfileView } from '../domain/pilotPolicy';
+import type { RiderLocationView, RiderPublicProfileView } from '../domain/pilotPolicy';
 
 interface OrderDetailPanelProps {
   order: DeliveryOrder | null;
@@ -30,6 +31,7 @@ interface OrderDetailPanelProps {
   activeProfile: PilotProfile | null;
   profiles: PilotProfile[];
   riderPublicProfiles: RiderPublicProfileView[];
+  locations: RiderLocationView[];
   onAssign: (orderId: string, riderId: string) => Promise<void>;
   onTransition: (
     orderId: string,
@@ -45,6 +47,7 @@ export function OrderDetailPanel({
   activeProfile,
   profiles,
   riderPublicProfiles,
+  locations,
   onAssign,
   onTransition,
 }: OrderDetailPanelProps) {
@@ -188,6 +191,42 @@ export function OrderDetailPanel({
             </strong>
           </span>
         </div>
+
+        {order.assignedRiderId && (
+          <div className="flex items-start gap-2 text-xs text-slate-400">
+            {(() => {
+              const loc = locations.find((l) => l.riderProfileId === order.assignedRiderId);
+              if (!loc) {
+                return (
+                  <>
+                    <Radio className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                    <span>Ubicación en vivo no compartida o envío sin seguimiento activo.</span>
+                  </>
+                );
+              }
+              return (
+                <>
+                  <Radio
+                    className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                      loc.freshness.state === 'live'
+                        ? 'text-[#38BDF8]'
+                        : loc.freshness.state === 'stale'
+                          ? 'text-amber-400'
+                          : loc.freshness.state === 'denied'
+                            ? 'text-red-400'
+                            : 'text-slate-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="text-slate-200">
+                    {loc.freshness.label} · {formatLocalDateTime(loc.recordedAt)}
+                    {typeof loc.accuracyMeters === 'number' ? ` (±${loc.accuracyMeters} m)` : ''}
+                  </span>
+                </>
+              );
+            })()}
+          </div>
+        )}
 
         {order.assignedRiderId && (
           <div className="border-t border-[#132038] pt-3" data-testid="assigned-rider-public-card">

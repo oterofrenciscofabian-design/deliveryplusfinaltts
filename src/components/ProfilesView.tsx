@@ -15,6 +15,7 @@ import type { RiderPublicProfileView } from '../domain/pilotPolicy';
 import { RiderPublicProfileModal } from './RiderPublicProfileModal';
 
 interface ProfilesViewProps {
+  isSupabaseMode?: boolean;
   profiles: PilotProfile[];
   riderPublicProfiles: RiderPublicProfileView[];
   activeRole: UserRole;
@@ -40,6 +41,7 @@ interface ProfilesViewProps {
 }
 
 export function ProfilesView({
+  isSupabaseMode = false,
   profiles,
   riderPublicProfiles,
   activeRole,
@@ -118,16 +120,34 @@ export function ProfilesView({
       </div>
 
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-        {/* Formulario de alta */}
+        {/* Formulario de alta (en Supabase cada cuenta Auth tiene su propio perfil 1:1 al registrarse) */}
         <div className="lg:col-span-5">
-          <form
-            onSubmit={handleSubmit}
-            className="space-y-4 rounded-xl border border-[#16233B] bg-[#080F1D] p-6"
-          >
-            <div className="flex items-center gap-2 border-b border-[#16233B] pb-3">
-              <UserPlus className="h-5 w-5 text-[#38BDF8]" aria-hidden="true" />
-              <h2 className="text-lg font-bold text-white">Registrar perfil</h2>
+          {isSupabaseMode && profiles.some((p) => p.id === activeProfileId) ? (
+            <div className="space-y-3 rounded-xl border border-[#16233B] bg-[#080F1D] p-6">
+              <div className="flex items-center gap-2 border-b border-[#16233B] pb-3">
+                <UserPlus className="h-5 w-5 text-[#38BDF8]" aria-hidden="true" />
+                <h2 className="text-lg font-bold text-white">Alta vinculada a Supabase Auth</h2>
+              </div>
+              <p className="text-xs leading-relaxed text-slate-300">
+                Con RLS activo, cada cuenta de correo tiene un único perfil propio en{' '}
+                <code className="text-[#38BDF8]">public.profiles</code>. Para sumar otro comercio,
+                emprendedor o repartidor de prueba, cerrá sesión y creá una nueva cuenta desde el
+                acceso inicial.
+              </p>
+              <p className="text-xs leading-relaxed text-slate-400">
+                El rol <strong className="text-slate-200">Operación (admin)</strong> solo puede
+                otorgarse desde el SQL Editor de Supabase y nunca desde el cliente.
+              </p>
             </div>
+          ) : (
+            <form
+              onSubmit={handleSubmit}
+              className="space-y-4 rounded-xl border border-[#16233B] bg-[#080F1D] p-6"
+            >
+              <div className="flex items-center gap-2 border-b border-[#16233B] pb-3">
+                <UserPlus className="h-5 w-5 text-[#38BDF8]" aria-hidden="true" />
+                <h2 className="text-lg font-bold text-white">Registrar perfil</h2>
+              </div>
 
             {formError && (
               <div
@@ -243,6 +263,7 @@ export function ProfilesView({
               {submitting ? 'Registrando...' : 'Guardar perfil'}
             </button>
           </form>
+          )}
         </div>
 
         {/* Nómina actual */}

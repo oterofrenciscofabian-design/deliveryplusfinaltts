@@ -140,5 +140,102 @@ test('Stage 2 server enforces consent, field projection, role authorization, and
     const weatherJson = (await weatherRes.json()) as { status: string; displayLabel: string };
     assert.equal(weatherJson.status, 'unavailable');
     assert.equal(weatherJson.displayLabel, 'Clima no disponible');
+
+    // 11. Stage 3: Rider live location authorization & auto-stop upon delivery
+    const nonRiderLocRes = await fetch(`${baseUrl}/api/locations/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        lat: -27.3671,
+        lng: -55.936,
+        accuracyMeters: 15,
+        trackingActive: true,
+        permissionState: 'granted',
+        activeOrderId: 'test-ord-2',
+        actorRole: 'comercio',
+        actorProfileId: 'test-com-1',
+      }),
+    });
+    assert.equal(nonRiderLocRes.status, 403);
+
+    const wrongOrderLocRes = await fetch(`${baseUrl}/api/locations/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        lat: -27.3671,
+        lng: -55.936,
+        accuracyMeters: 15,
+        trackingActive: true,
+        permissionState: 'granted',
+        activeOrderId: 'test-ord-2',
+        actorRole: 'repartidor',
+        actorProfileId: 'test-rep-2',
+      }),
+    });
+    assert.equal(wrongOrderLocRes.status, 403);
+
+    const validLocRes = await fetch(`${baseUrl}/api/locations/me`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        lat: -27.3671,
+        lng: -55.936,
+        accuracyMeters: 12,
+        trackingActive: true,
+        permissionState: 'granted',
+        activeOrderId: 'test-ord-2',
+        actorRole: 'repartidor',
+        actorProfileId: 'test-rep-1',
+      }),
+    });
+    assert.equal(validLocRes.status, 200);
+
+    // Assigned requester (test-emp-1) sees location; unrelated requester (test-com-1) and other rider (test-rep-2) do not
+    const empLocs = (await (
+      await fetch(`${baseUrl}/api/locations?role=emprendedor&profileId=test-emp-1`)
+    ).json()) as { locations: unknown[] };
+    assert.equal(empLocs.locations.length, 1);
+
+    const comLocs = (await (
+      await fetch(`${baseUrl}/api/locations?role=comercio&profileId=test-com-1`)
+    ).json()) as { locations: unknown[] };
+    assert.equal(comLocs.locations.length, 0);
+
+    const otherRiderLocs = (await (
+      await fetch(`${baseUrl}/api/locations?role=repartidor&profileId=test-rep-2`)
+    ).json()) as { locations: unknown[] };
+    assert.equal(otherRiderLocs.locations.length, 0);
+
+    const adminLocs = (await (await fetch(`${baseUrl}/api/locations?role=admin`)).json()) as {
+      locations: unknown[];
+    };
+    assert.equal(adminLocs.locations.length, 1);
+
+    // Complete delivery flow and verify tracking auto-stops
+    for (const nextStatus of ['en_camino_retiro', 'retirado', 'en_camino_entrega', 'entregado']) {
+      const trRes = await fetch(`${baseUrl}/api/orders/test-ord-2/transition`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          toStatus: nextStatus,
+          actorRole: 'repartidor',
+          actorProfileId: 'test-rep-1',
+          actorName: 'Lucas Fernández (Prueba)',
+        }),
+      });
+      assert.equal(trRes.status, 200);
+    }
+
+    const empLocsAfterDelivery = (await (
+      await fetch(`${baseUrl}/api/locations?role=emprendedor&profileId=test-emp-1`)
+    ).json()) as { locations: unknown[] };
+    assert.equal(empLocsAfterDelivery.locations.length, 0);
+
+    const adminLocsAfterDelivery = (await (
+      await fetch(`${baseUrl}/api/locations?role=admin`)
+    ).json()) as { locations: { trackingActive: boolean; activeOrderId: string | null }[] };
+    assert.equal(adminLocsAfterDelivery.locations[0]?.trackingActive, false);
+    assert.equal(adminLocsAfterDelivery.locations[0]?.activeOrderId, null);
   });
 });
+

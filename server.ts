@@ -22,19 +22,36 @@ import {
   type WeatherReport,
 } from './src/domain/dispatch.ts';
 import {
+  ACTIVE_TRACKING_ORDER_STATUSES,
   buildPublicRiderProfile,
   canEditRiderPublicProfile,
+  canViewRiderLocation,
   canViewRiderPublicProfile,
+  classifyLocationFreshness,
+  validateRiderLocationInput,
   validateRiderPublicProfileInput,
+  type RiderLocationRecord,
+  type RiderLocationView,
   type RiderPublicProfileRecord,
   type RiderPublicProfileView,
 } from './src/domain/pilotPolicy.ts';
 import type { LiveWeatherPayload } from './src/domain/weather.ts';
 import {
+  TtsRateLimiter,
+  validateTtsEvaluateInput,
+  type TtsProviderId,
+} from './src/domain/ttsEvaluation.ts';
+import {
   createUserScopedSupabaseClient,
   getServerPersistenceResolution,
 } from './src/infrastructure/supabaseServer.ts';
 import { getPilotLiveWeather } from './src/infrastructure/weatherService.ts';
+import { fetchElevenLabsAccountVoices } from './src/infrastructure/tts/elevenLabsProvider.ts';
+import { createTtsProviderRegistry } from './src/infrastructure/tts/registry.ts';
+import {
+  sanitizeProviderErrorMessage,
+  type VoiceProvider,
+} from './src/infrastructure/tts/types.ts';
 
 interface PilotStore {
   nextOrderSeq: number;
@@ -42,12 +59,14 @@ interface PilotStore {
   orders: DeliveryOrder[];
   weatherReport: WeatherReport | null;
   riderPublicProfiles?: Record<string, RiderPublicProfileRecord>;
+  riderLocations?: Record<string, RiderLocationRecord>;
 }
 
 export interface CreateAppServerOptions {
   storePath?: string;
   enableVite?: boolean;
   weatherFetcher?: () => Promise<LiveWeatherPayload>;
+  ttsProviders?: Partial<Record<TtsProviderId, VoiceProvider>>;
 }
 
 const DEFAULT_STORE_PATH = path.resolve(process.cwd(), 'data', 'pilot-store.json');
@@ -64,6 +83,7 @@ function ensureStoreFile(storePath: string): PilotStore {
       orders: [],
       weatherReport: null,
       riderPublicProfiles: {},
+      riderLocations: {},
     };
     fs.writeFileSync(storePath, JSON.stringify(initial, null, 2), 'utf8');
     return initial;
@@ -72,6 +92,9 @@ function ensureStoreFile(storePath: string): PilotStore {
   const parsed = JSON.parse(raw) as PilotStore;
   if (!parsed.riderPublicProfiles) {
     parsed.riderPublicProfiles = {};
+  }
+  if (!parsed.riderLocations) {
+    parsed.riderLocations = {};
   }
   return parsed;
 }
@@ -197,10 +220,146 @@ function buildLocalScopedRiderPublicProfiles(params: {
   return result;
 }
 
+function buildLocalScopedLocations(params: {
+  store: PilotStore;
+  actorRole: UserRole;
+  actorProfileId?: string;
+}): RiderLocationView[] {
+  const { store, actorRole, actorProfileId } = params;
+  const records = Object.values(store.riderLocations ?? {});
+  const views: RiderLocationView[] = [];
+
+  for (const record of records) {
+    const access = canViewRiderLocation({
+      actorRole,
+      actorProfileId,
+      location: record,
+      orders: store.orders,
+    });
+    if (!access.allowed) continue;
+
+    const rider = store.profiles.find((p) => p.id === record.riderProfileId);
+    const activeOrder = record.activeOrderId
+      ? store.orders.find((o) => o.id === record.activeOrderId)
+      : undefined;
+
+    views.push({
+      ...record,
+      riderName: rider?.name ?? activeOrder?.assignedRiderName ?? 'Repartidor asignado',
+      vehicle: rider?.vehicle ?? null,
+      activeOrderCode: activeOrder?.code ?? null,
+      freshness: classifyLocationFreshness({
+        permissionState: record.permissionState,
+        trackingActive: record.trackingActive,
+        recordedAt: record.recordedAt,
+      }),
+    });
+  }
+
+  return views;
+}
+
+function buildSupabaseScopedLocations(params: {
+  rows: Record<string, unknown>[];
+  profiles: PilotProfile[];
+  orders: DeliveryOrder[];
+  riderPublicProfiles: RiderPublicProfileView[];
+}): RiderLocationView[] {
+  const { rows, profiles, orders, riderPublicProfiles } = params;
+  return rows.map((row) => {
+    const riderProfileId = String(row.rider_profile_id);
+    const activeOrderId = (row.active_order_id as string | null) ?? null;
+    const permissionState =
+      row.permission_state === 'granted' ||
+      row.permission_state === 'denied' ||
+      row.permission_state === 'unavailable'
+        ? row.permission_state
+        : 'unavailable';
+    const trackingActive = Boolean(row.tracking_active);
+    const recordedAt = String(row.recorded_at);
+
+    const riderProfile = profiles.find((p) => p.id === riderProfileId);
+    const publicProfile = riderPublicProfiles.find((rp) => rp.profileId === riderProfileId);
+    const activeOrder = activeOrderId
+      ? orders.find((o) => o.id === activeOrderId)
+      : orders.find((o) => o.assignedRiderId === riderProfileId);
+
+    return {
+      riderProfileId,
+      activeOrderId,
+      lat: Number(row.lat),
+      lng: Number(row.lng),
+      accuracyMeters:
+        typeof row.accuracy_meters === 'number' && Number.isFinite(row.accuracy_meters)
+          ? Math.round(row.accuracy_meters)
+          : null,
+      trackingActive,
+      permissionState,
+      recordedAt,
+      riderName:
+        riderProfile?.name ??
+        publicProfile?.displayName ??
+        activeOrder?.assignedRiderName ??
+        'Repartidor asignado',
+      vehicle: riderProfile?.vehicle ?? publicProfile?.vehicle ?? null,
+      activeOrderCode: activeOrder?.code ?? null,
+      freshness: classifyLocationFreshness({
+        permissionState,
+        trackingActive,
+        recordedAt,
+      }),
+    };
+  });
+}
+
 export async function createAppServer(options: CreateAppServerOptions = {}) {
   const storePath = options.storePath ?? DEFAULT_STORE_PATH;
   const enableVite = options.enableVite ?? process.env.NODE_ENV !== 'production';
   const weatherFetcher = options.weatherFetcher ?? getPilotLiveWeather;
+  const ttsRegistry = createTtsProviderRegistry(options.ttsProviders);
+  const ttsRateLimiter = new TtsRateLimiter(15, 10 * 60 * 1000);
+
+  async function requireAdminForTts(
+    req: express.Request,
+    res: express.Response
+  ): Promise<{ ok: true; userKey: string } | { ok: false }> {
+    const resolution = getServerPersistenceResolution();
+    if (resolution.mode === 'supabase') {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Sesión requerida para acceder al laboratorio TTS.' });
+        return { ok: false };
+      }
+      const supabase = createUserScopedSupabaseClient(token);
+      const { data: authData, error: authErr } = await supabase.auth.getUser();
+      if (authErr || !authData.user) {
+        res.status(401).json({ error: 'Sesión inválida o vencida.' });
+        return { ok: false };
+      }
+      const { data: myProfile, error: profErr } = await supabase
+        .from('profiles')
+        .select('role')
+        .eq('user_id', authData.user.id)
+        .maybeSingle();
+
+      if (profErr || !myProfile || myProfile.role !== 'admin') {
+        res.status(403).json({
+          error: 'Solo un administrador/operador autorizado puede usar el laboratorio de evaluación TTS.',
+        });
+        return { ok: false };
+      }
+      return { ok: true, userKey: authData.user.id };
+    }
+
+    const rawRole = req.header('x-pilot-role') ?? req.body?.actorRole ?? req.query?.role;
+    if (rawRole !== 'admin') {
+      res.status(403).json({
+        error: 'Solo un administrador/operador autorizado puede usar el laboratorio de evaluación TTS.',
+      });
+      return { ok: false };
+    }
+    return { ok: true, userKey: 'local-admin' };
+  }
 
   const app = express();
   app.use(express.json({ limit: '256kb' }));
@@ -254,32 +413,45 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
         return;
       }
 
-      const [profilesRes, ordersRes, eventsRes, weatherRes, publicRidersRes] = await Promise.all([
-        supabase.from('profiles').select('*').order('created_at', { ascending: true }),
-        supabase.from('orders').select('*').order('created_at', { ascending: false }),
-        supabase.from('order_events').select('*').order('timestamp', { ascending: true }),
-        supabase
-          .from('weather_observations')
-          .select('*')
-          .order('observed_at', { ascending: false })
-          .limit(1),
-        supabase.from('rider_public_profiles').select('*'),
-      ]);
+      const [profilesRes, ordersRes, eventsRes, weatherRes, publicRidersRes, locationsRes] =
+        await Promise.all([
+          supabase.from('profiles').select('*').order('created_at', { ascending: true }),
+          supabase.from('orders').select('*').order('created_at', { ascending: false }),
+          supabase.from('order_events').select('*').order('timestamp', { ascending: true }),
+          supabase
+            .from('weather_observations')
+            .select('*')
+            .order('observed_at', { ascending: false })
+            .limit(1),
+          supabase.from('rider_public_profiles').select('*'),
+          supabase.from('rider_locations').select('*'),
+        ]);
 
-      if (profilesRes.error || ordersRes.error || eventsRes.error || weatherRes.error) {
+      if (
+        profilesRes.error ||
+        ordersRes.error ||
+        eventsRes.error ||
+        weatherRes.error ||
+        publicRidersRes.error ||
+        locationsRes.error
+      ) {
         const msg =
           profilesRes.error?.message ||
           ordersRes.error?.message ||
           eventsRes.error?.message ||
           weatherRes.error?.message ||
+          publicRidersRes.error?.message ||
+          locationsRes.error?.message ||
           'Error al consultar Supabase.';
         res.status(500).json({ error: msg });
         return;
       }
 
-      const profiles = (profilesRes.data ?? []).map((row) =>
-        mapSupabaseProfileRow(row as Record<string, unknown>)
-      );
+      const rawProfiles = (profilesRes.data ?? []) as Record<string, unknown>[];
+      const profiles = rawProfiles.map((row) => mapSupabaseProfileRow(row));
+      const ownRawProfile =
+        rawProfiles.find((row) => String(row.user_id) === authData.user.id) ?? null;
+      const ownProfile = ownRawProfile ? mapSupabaseProfileRow(ownRawProfile) : null;
       const eventsByOrder = new Map<string, OrderEvent[]>();
       for (const rawEv of eventsRes.data ?? []) {
         const evRow = rawEv as Record<string, unknown>;
@@ -303,7 +475,6 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
         return mapSupabaseOrderRow(r, eventsByOrder.get(String(r.id)) ?? []);
       });
 
-      const ownProfile = profiles.find((p) => p.role !== 'admin') ?? profiles[0] ?? null;
       const riderPublicProfiles: RiderPublicProfileView[] = [];
       for (const rawPublic of publicRidersRes.data ?? []) {
         const r = rawPublic as Record<string, unknown>;
@@ -345,12 +516,21 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
           }
         : null;
 
+      const locations = buildSupabaseScopedLocations({
+        rows: (locationsRes.data ?? []) as Record<string, unknown>[],
+        profiles,
+        orders,
+        riderPublicProfiles,
+      });
+
       res.json({
+        currentProfileId: ownProfile?.id ?? null,
         profiles,
         orders,
         metrics: computePilotMetrics(profiles, orders),
         weatherReport,
         riderPublicProfiles,
+        locations,
       });
       return;
     }
@@ -370,6 +550,11 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
       actorRole: role,
       actorProfileId: profileId,
     });
+    const locations = buildLocalScopedLocations({
+      store,
+      actorRole: role,
+      actorProfileId: profileId,
+    });
 
     res.json({
       profiles: store.profiles,
@@ -377,7 +562,278 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
       metrics,
       weatherReport: store.weatherReport,
       riderPublicProfiles,
+      locations,
     });
+  });
+
+  app.get('/api/locations', async (req, res) => {
+    const resolution = getServerPersistenceResolution();
+
+    if (resolution.mode === 'supabase') {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Sesión requerida para consultar ubicaciones.' });
+        return;
+      }
+      const supabase = createUserScopedSupabaseClient(token);
+      const { data: authData, error: authErr } = await supabase.auth.getUser();
+      if (authErr || !authData.user) {
+        res.status(401).json({ error: 'Sesión inválida.' });
+        return;
+      }
+
+      const [locationsRes, profilesRes, ordersRes, publicRidersRes] = await Promise.all([
+        supabase.from('rider_locations').select('*'),
+        supabase.from('profiles').select('*'),
+        supabase.from('orders').select('*'),
+        supabase.from('rider_public_profiles').select('*'),
+      ]);
+
+      if (locationsRes.error) {
+        res.status(403).json({ error: locationsRes.error.message });
+        return;
+      }
+
+      const profiles = ((profilesRes.data ?? []) as Record<string, unknown>[]).map((r) =>
+        mapSupabaseProfileRow(r)
+      );
+      const orders = ((ordersRes.data ?? []) as Record<string, unknown>[]).map((r) =>
+        mapSupabaseOrderRow(r, [])
+      );
+      const riderPublicProfiles = ((publicRidersRes.data ?? []) as Record<string, unknown>[])
+        .map((r) =>
+          buildPublicRiderProfile({
+            profile: {
+              id: String(r.profile_id),
+              name: String(r.display_name),
+              role: 'repartidor',
+              vehicle: (r.vehicle as VehicleType | undefined) ?? undefined,
+              rainGearReady: Boolean(r.rain_gear_ready),
+            },
+            displayName: String(r.display_name),
+            photoUrl: (r.photo_url as string | null) ?? null,
+            publicConsent: Boolean(r.public_consent),
+            consentUpdatedAt: (r.consent_updated_at as string | null) ?? null,
+            realCompletedDeliveries: 0,
+            allowDraftForOwner: true,
+          })
+        )
+        .filter((v): v is RiderPublicProfileView => Boolean(v));
+
+      const locations = buildSupabaseScopedLocations({
+        rows: (locationsRes.data ?? []) as Record<string, unknown>[],
+        profiles,
+        orders,
+        riderPublicProfiles,
+      });
+
+      res.json({ locations });
+      return;
+    }
+
+    const store = ensureStoreFile(storePath);
+    const actorRole = parseRole(req.query.role ?? req.header('x-pilot-role'));
+    const actorProfileId =
+      typeof req.query.profileId === 'string' && req.query.profileId.trim().length > 0
+        ? req.query.profileId.trim()
+        : req.header('x-pilot-profile-id')?.trim() || undefined;
+
+    res.json({
+      locations: buildLocalScopedLocations({ store, actorRole, actorProfileId }),
+    });
+  });
+
+  app.put('/api/locations/me', async (req, res) => {
+    const body = req.body ?? {};
+    const validation = validateRiderLocationInput(body);
+    if (!validation.valid || !validation.normalized) {
+      res.status(400).json({ error: validation.errors.join(' ') });
+      return;
+    }
+
+    const { lat, lng, accuracyMeters, trackingActive, permissionState, activeOrderId } =
+      validation.normalized;
+    const resolution = getServerPersistenceResolution();
+
+    if (resolution.mode === 'supabase') {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ error: 'Sesión requerida para actualizar ubicación.' });
+        return;
+      }
+      const supabase = createUserScopedSupabaseClient(token);
+      const { data: authData, error: authErr } = await supabase.auth.getUser();
+      if (authErr || !authData.user) {
+        res.status(401).json({ error: 'Sesión inválida.' });
+        return;
+      }
+
+      const { data: myProfileRow, error: profErr } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('user_id', authData.user.id)
+        .maybeSingle();
+
+      if (profErr || !myProfileRow) {
+        res.status(403).json({ error: 'Perfil autenticado no encontrado.' });
+        return;
+      }
+
+      const myProfile = mapSupabaseProfileRow(myProfileRow as Record<string, unknown>);
+      if (myProfile.role !== 'repartidor') {
+        res.status(403).json({ error: 'Solo los repartidores pueden emitir ubicación operativa.' });
+        return;
+      }
+
+      let verifiedOrderCode: string | null = null;
+      if (activeOrderId) {
+        const { data: orderRow, error: ordErr } = await supabase
+          .from('orders')
+          .select('id, code, status, assigned_rider_profile_id')
+          .eq('id', activeOrderId)
+          .maybeSingle();
+
+        if (ordErr || !orderRow) {
+          res.status(404).json({ error: 'Envío activo no encontrado o sin permisos.' });
+          return;
+        }
+        if (String(orderRow.assigned_rider_profile_id ?? '') !== myProfile.id) {
+          res.status(403).json({ error: 'Solo podés compartir ubicación para envíos asignados a vos.' });
+          return;
+        }
+        if (!(ACTIVE_TRACKING_ORDER_STATUSES as readonly string[]).includes(String(orderRow.status))) {
+          res.status(400).json({
+            error: 'El seguimiento solo puede activarse en envíos en curso (no finalizados).',
+          });
+          return;
+        }
+        verifiedOrderCode = String(orderRow.code);
+      }
+
+      const now = new Date().toISOString();
+      const { data: upserted, error: upsertErr } = await supabase
+        .from('rider_locations')
+        .upsert(
+          {
+            rider_profile_id: myProfile.id,
+            rider_user_id: authData.user.id,
+            active_order_id: trackingActive ? activeOrderId : null,
+            lat,
+            lng,
+            accuracy_meters: accuracyMeters,
+            tracking_active: trackingActive,
+            permission_state: permissionState,
+            recorded_at: now,
+          },
+          { onConflict: 'rider_profile_id' }
+        )
+        .select('*')
+        .single();
+
+      if (upsertErr || !upserted) {
+        res.status(403).json({ error: upsertErr?.message ?? 'No se pudo guardar la ubicación.' });
+        return;
+      }
+
+      const location: RiderLocationView = {
+        riderProfileId: myProfile.id,
+        activeOrderId: (upserted.active_order_id as string | null) ?? null,
+        lat: Number(upserted.lat),
+        lng: Number(upserted.lng),
+        accuracyMeters:
+          typeof upserted.accuracy_meters === 'number' ? Math.round(upserted.accuracy_meters) : null,
+        trackingActive: Boolean(upserted.tracking_active),
+        permissionState,
+        recordedAt: String(upserted.recorded_at),
+        riderName: myProfile.name,
+        vehicle: myProfile.vehicle ?? null,
+        activeOrderCode: trackingActive ? verifiedOrderCode : null,
+        freshness: classifyLocationFreshness({
+          permissionState,
+          trackingActive: Boolean(upserted.tracking_active),
+          recordedAt: String(upserted.recorded_at),
+        }),
+      };
+
+      res.json({ location });
+      return;
+    }
+
+    const store = ensureStoreFile(storePath);
+    const actorRole = parseRole(body.actorRole ?? req.header('x-pilot-role'));
+    const actorProfileId =
+      typeof body.actorProfileId === 'string' && body.actorProfileId.trim().length > 0
+        ? body.actorProfileId.trim()
+        : req.header('x-pilot-profile-id')?.trim() || undefined;
+
+    if (actorRole !== 'repartidor' || !actorProfileId) {
+      res.status(403).json({
+        error: 'Solo un repartidor identificado puede registrar su ubicación en tiempo real.',
+      });
+      return;
+    }
+
+    const riderProfile = store.profiles.find(
+      (p) => p.id === actorProfileId && p.role === 'repartidor'
+    );
+    if (!riderProfile) {
+      res.status(404).json({ error: 'Perfil de repartidor no encontrado.' });
+      return;
+    }
+
+    let verifiedOrderCode: string | null = null;
+    if (activeOrderId) {
+      const order = store.orders.find((o) => o.id === activeOrderId);
+      if (!order) {
+        res.status(404).json({ error: 'Envío no encontrado.' });
+        return;
+      }
+      if (order.assignedRiderId !== riderProfile.id) {
+        res.status(403).json({
+          error: 'Solo podés compartir ubicación para un envío asignado a tu perfil.',
+        });
+        return;
+      }
+      if (!(ACTIVE_TRACKING_ORDER_STATUSES as readonly string[]).includes(order.status)) {
+        res.status(400).json({
+          error: 'El seguimiento solo puede activarse en envíos en curso (no finalizados).',
+        });
+        return;
+      }
+      verifiedOrderCode = order.code;
+    }
+
+    const now = new Date().toISOString();
+    const record: RiderLocationRecord = {
+      riderProfileId: riderProfile.id,
+      activeOrderId: trackingActive ? activeOrderId : null,
+      lat,
+      lng,
+      accuracyMeters,
+      trackingActive,
+      permissionState,
+      recordedAt: now,
+    };
+
+    if (!store.riderLocations) {
+      store.riderLocations = {};
+    }
+    store.riderLocations[riderProfile.id] = record;
+    saveStore(store, storePath);
+
+    const location: RiderLocationView = {
+      ...record,
+      riderName: riderProfile.name,
+      vehicle: riderProfile.vehicle ?? null,
+      activeOrderCode: trackingActive ? verifiedOrderCode : null,
+      freshness: classifyLocationFreshness({
+        permissionState: record.permissionState,
+        trackingActive: record.trackingActive,
+        recordedAt: record.recordedAt,
+      }),
+    };
+
+    res.json({ location });
   });
 
   app.post('/api/profiles', async (req, res) => {
@@ -838,6 +1294,9 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     if (store.riderPublicProfiles && store.riderPublicProfiles[id]) {
       delete store.riderPublicProfiles[id];
     }
+    if (store.riderLocations && store.riderLocations[id]) {
+      delete store.riderLocations[id];
+    }
     saveStore(store, storePath);
     res.json({ ok: true });
   });
@@ -1216,6 +1675,21 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
             : `Estado actualizado de ${currentOrder.status} a ${toStatus}.`,
       });
 
+      if (
+        (toStatus === 'entregado' || toStatus === 'cancelado') &&
+        currentOrder.assigned_rider_user_id === authData.user.id
+      ) {
+        await supabase
+          .from('rider_locations')
+          .update({
+            tracking_active: false,
+            active_order_id: null,
+            recorded_at: new Date().toISOString(),
+          })
+          .eq('rider_user_id', authData.user.id)
+          .eq('active_order_id', id);
+      }
+
       res.json({ order: mapSupabaseOrderRow(updatedOrder as Record<string, unknown>, []) });
       return;
     }
@@ -1273,6 +1747,19 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
           ? note.trim()
           : `Estado actualizado de ${prevStatus} a ${toStatus}.`,
     });
+
+    if (
+      (toStatus === 'entregado' || toStatus === 'cancelado') &&
+      order.assignedRiderId &&
+      store.riderLocations?.[order.assignedRiderId]?.activeOrderId === id
+    ) {
+      store.riderLocations[order.assignedRiderId] = {
+        ...store.riderLocations[order.assignedRiderId],
+        trackingActive: false,
+        activeOrderId: null,
+        recordedAt: now,
+      };
+    }
 
     saveStore(store, storePath);
     res.json({ order });
@@ -1528,6 +2015,99 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     store.orders = store.orders.filter((o) => !o.isSandboxTest);
     saveStore(store, storePath);
     res.json({ ok: true });
+  });
+
+  // --- MODO DE EVALUACIÓN TTS (aislado del flujo operativo, solo admin/operador) ---
+  app.get('/api/tts/status', async (req, res) => {
+    const auth = await requireAdminForTts(req, res);
+    if (!auth.ok) return;
+
+    res.json({
+      providers: ttsRegistry.listProviders().map((p) => p.getConfigStatus()),
+      metrics: ttsRegistry.getMetrics(),
+      externalProbeNotice:
+        'Ronda 1 recomendada: comparar Gemini TTS directo, ElevenLabs directo y VozSur (tts-delivery.onrender.com) como referencia aparte (usa Gemini 3.8 Flash TTS y 7 voces femeninas). Chatterbox queda para Ronda 2 cuando exista instancia propia.',
+    });
+  });
+
+  app.get('/api/tts/elevenlabs/voices', async (req, res) => {
+    const auth = await requireAdminForTts(req, res);
+    if (!auth.ok) return;
+
+    const apiKey = (process.env.ELEVENLABS_API_KEY ?? '').trim();
+    if (!apiKey) {
+      res.status(400).json({ error: 'ELEVENLABS_API_KEY no está configurada en el servidor.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableFinished) {
+        controller.abort();
+      }
+    };
+    res.on('close', onClose);
+
+    try {
+      const voices = await fetchElevenLabsAccountVoices(apiKey, controller.signal);
+      res.json({ voices });
+    } catch (err) {
+      res.status(502).json({ error: sanitizeProviderErrorMessage(err) });
+    } finally {
+      res.off('close', onClose);
+    }
+  });
+
+  app.post('/api/tts/evaluate', async (req, res) => {
+    const auth = await requireAdminForTts(req, res);
+    if (!auth.ok) return;
+
+    const validation = validateTtsEvaluateInput(req.body);
+    if (!validation.valid || !validation.normalized) {
+      res.status(400).json({ error: validation.errors.join(' ') });
+      return;
+    }
+
+    const rateCheck = ttsRateLimiter.check(auth.userKey);
+    if (!rateCheck.allowed) {
+      res.setHeader('Retry-After', String(rateCheck.retryAfterSeconds));
+      res.status(429).json({
+        error: `Límite de evaluación alcanzado (máximo 15 pruebas cada 10 minutos). Reintentá en ${rateCheck.retryAfterSeconds}s.`,
+      });
+      return;
+    }
+
+    const provider = ttsRegistry.getProvider(validation.normalized.provider);
+    if (!provider) {
+      res.status(400).json({ error: 'Proveedor TTS no soportado.' });
+      return;
+    }
+
+    const controller = new AbortController();
+    const onClose = () => {
+      if (!res.writableFinished) {
+        controller.abort();
+      }
+    };
+    res.on('close', onClose);
+
+    try {
+      const result = await provider.synthesize(
+        {
+          persona: validation.normalized.persona,
+          text: validation.normalized.text,
+          comparisonMode: validation.normalized.comparisonMode,
+          modelOverride: validation.normalized.modelOverride,
+          voiceIdOverride: validation.normalized.voiceIdOverride,
+        },
+        controller.signal
+      );
+
+      ttsRegistry.recordMetric(result);
+      res.json({ result });
+    } finally {
+      res.off('close', onClose);
+    }
   });
 
   if (enableVite) {

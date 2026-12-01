@@ -11,11 +11,13 @@ import {
   type WeatherCondition,
   type WeatherReport,
 } from '../domain/dispatch';
-import type { RiderPublicProfileView } from '../domain/pilotPolicy';
+import type { RiderLocationView, RiderPublicProfileView } from '../domain/pilotPolicy';
 import type { LiveWeatherPayload } from '../domain/weather';
+import type { RealtimeConnectionStatus } from '../services/realtimeSync';
 import { OrderDetailPanel } from './OrderDetailPanel';
 import { WeatherPanel } from './WeatherPanel';
 import { MapModuleCard } from './MapModuleCard';
+import { RiderTrackingControls } from './RiderTrackingControls';
 
 type StatusFilter = 'todos' | 'pendientes' | 'en_curso' | 'entregados' | 'incidentes';
 
@@ -26,14 +28,18 @@ interface OperationsWorkspaceProps {
   onChangeRole: (role: UserRole, profileId?: string) => void;
   profiles: PilotProfile[];
   riderPublicProfiles: RiderPublicProfileView[];
+  locations: RiderLocationView[];
   orders: DeliveryOrder[];
   weatherReport: WeatherReport | null;
   liveWeather: LiveWeatherPayload | null;
   liveWeatherLoading: boolean;
   liveWeatherError: string | null;
+  lastSyncedAt: string | null;
+  realtimeStatus: RealtimeConnectionStatus;
   loading: boolean;
   error: string | null;
   onRetry: () => void;
+  onRefreshNow: () => void;
   onRefreshLiveWeather: () => void;
   onOpenCreateOrder: () => void;
   onGoToProfiles: () => void;
@@ -45,6 +51,14 @@ interface OperationsWorkspaceProps {
     delayMinutes?: number
   ) => Promise<void>;
   onUpdateWeather: (condition: WeatherCondition, note: string) => Promise<void>;
+  onUpdateMyLocation: (payload: {
+    lat: number;
+    lng: number;
+    accuracyMeters: number | null;
+    trackingActive: boolean;
+    permissionState: 'granted' | 'denied' | 'unavailable';
+    activeOrderId: string | null;
+  }) => Promise<void>;
   onSeedSandbox: () => Promise<void>;
 }
 
@@ -55,20 +69,25 @@ export function OperationsWorkspace({
   onChangeRole,
   profiles,
   riderPublicProfiles,
+  locations,
   orders,
   weatherReport,
   liveWeather,
   liveWeatherLoading,
   liveWeatherError,
+  lastSyncedAt,
+  realtimeStatus,
   loading,
   error,
   onRetry,
+  onRefreshNow,
   onRefreshLiveWeather,
   onOpenCreateOrder,
   onGoToProfiles,
   onAssignOrder,
   onTransitionOrder,
   onUpdateWeather,
+  onUpdateMyLocation,
   onSeedSandbox,
 }: OperationsWorkspaceProps) {
   const [searchTerm, setSearchTerm] = useState('');
@@ -82,6 +101,29 @@ export function OperationsWorkspace({
 
   const activeProfile =
     profilesForRole.find((p) => p.id === activeProfileId) ?? profilesForRole[0] ?? null;
+
+  const dailySummary = useMemo(() => {
+    let pending = 0;
+    let inProgress = 0;
+    let delivered = 0;
+    let incidents = 0;
+    for (const o of orders) {
+      if (o.status === 'pendiente') pending += 1;
+      else if (['asignado', 'en_camino_retiro', 'retirado', 'en_camino_entrega'].includes(o.status))
+        inProgress += 1;
+      else if (o.status === 'entregado') delivered += 1;
+      else if (o.status === 'con_reclamo' || o.status === 'cancelado') incidents += 1;
+    }
+    return { pending, inProgress, delivered, incidents };
+  }, [orders]);
+
+  const myRiderLocation = useMemo(
+    () =>
+      activeProfile && activeRole === 'repartidor'
+        ? locations.find((l) => l.riderProfileId === activeProfile.id) ?? null
+        : null,
+    [locations, activeProfile, activeRole]
+  );
 
   const filteredOrders = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -199,6 +241,93 @@ export function OperationsWorkspace({
         onRefreshLiveWeather={onRefreshLiveWeather}
         onUpdateManualWeather={onUpdateWeather}
       />
+
+      {/* Resumen operativo diario + sincronización en vivo */}
+      <section
+        aria-label="Resumen operativo y sincronización"
+        className="flex flex-col gap-3 rounded-xl border border-[#16233B] bg-[#080F1D] p-4 lg:flex-row lg:items-center lg:justify-between"
+      >
+        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 sm:gap-3">
+          <button
+            type="button"
+            onClick={() => setStatusFilter('pendientes')}
+            className="cursor-pointer rounded-lg border border-[#16233B] bg-[#050A14] px-3 py-2 text-left hover:border-[#243B61]"
+          >
+            <span className="block text-[11px] text-slate-400">Pendientes</span>
+            <span className="font-mono text-lg font-bold text-white tabular-nums">
+              {dailySummary.pending}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('en_curso')}
+            className="cursor-pointer rounded-lg border border-[#16233B] bg-[#050A14] px-3 py-2 text-left hover:border-[#243B61]"
+          >
+            <span className="block text-[11px] text-slate-400">En curso</span>
+            <span className="font-mono text-lg font-bold text-[#38BDF8] tabular-nums">
+              {dailySummary.inProgress}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('entregados')}
+            className="cursor-pointer rounded-lg border border-[#16233B] bg-[#050A14] px-3 py-2 text-left hover:border-[#243B61]"
+          >
+            <span className="block text-[11px] text-slate-400">Entregados</span>
+            <span className="font-mono text-lg font-bold text-emerald-400 tabular-nums">
+              {dailySummary.delivered}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setStatusFilter('incidentes')}
+            className="cursor-pointer rounded-lg border border-[#16233B] bg-[#050A14] px-3 py-2 text-left hover:border-[#243B61]"
+          >
+            <span className="block text-[11px] text-slate-400">Demoras / bajas</span>
+            <span className="font-mono text-lg font-bold text-amber-300 tabular-nums">
+              {dailySummary.incidents}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400 lg:justify-end">
+          <div>
+            <p className="text-slate-200">
+              {isSupabaseMode
+                ? realtimeStatus === 'connected'
+                  ? 'Canal Realtime conectado'
+                  : realtimeStatus === 'connecting'
+                    ? 'Conectando canal Realtime...'
+                    : 'Sincronización por recarga'
+                : 'Modo local (sincronización manual)'}
+            </p>
+            <p className="font-mono text-[11px] tabular-nums">
+              {lastSyncedAt
+                ? `Última actualización: ${formatLocalDateTime(lastSyncedAt)}`
+                : 'Sin sincronizar todavía'}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={onRefreshNow}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#1E3356] bg-[#0B1528] px-3 py-2 text-xs font-medium text-slate-100 hover:bg-[#10203B] disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>Actualizar ahora</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Control explícito de geolocalización cuando opera un repartidor */}
+      {activeRole === 'repartidor' && activeProfile && (
+        <RiderTrackingControls
+          riderProfile={activeProfile}
+          orders={orders}
+          myLocation={myRiderLocation}
+          onUpdateMyLocation={onUpdateMyLocation}
+        />
+      )}
 
       {/* Estado de error de red explícito (nunca lista vacía silenciosa) */}
       {error && (
@@ -397,14 +526,15 @@ export function OperationsWorkspace({
             activeProfile={activeProfile}
             profiles={profiles}
             riderPublicProfiles={riderPublicProfiles}
+            locations={locations}
             onAssign={onAssignOrder}
             onTransition={onTransitionOrder}
           />
         </div>
       </div>
 
-      {/* Estado desactivado del mapa hasta aprobación de proveedor de tiles */}
-      <MapModuleCard />
+      {/* Mapa operativo (Leaflet + MapTiler comercial al configurar VITE_MAPTILER_API_KEY) */}
+      <MapModuleCard locations={locations} activeRole={activeRole} />
     </div>
   );
 }

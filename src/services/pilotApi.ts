@@ -10,9 +10,35 @@ import type {
   WeatherCondition,
   WeatherReport,
 } from '../domain/dispatch';
-import type { PersistenceMode, RiderPublicProfileView } from '../domain/pilotPolicy';
+import type {
+  PersistenceMode,
+  RiderLocationView,
+  RiderPublicProfileView,
+} from '../domain/pilotPolicy';
 import type { LiveWeatherPayload } from '../domain/weather';
+import type {
+  TtsComparisonMode,
+  TtsEvaluationResult,
+  TtsMetricRecord,
+  TtsProviderConfigStatus,
+  TtsProviderId,
+  VoicePersonaId,
+} from '../domain/ttsEvaluation';
 import { getBrowserSupabaseClient } from '../infrastructure/supabaseClient';
+
+export interface TtsStatusResponse {
+  providers: TtsProviderConfigStatus[];
+  metrics: TtsMetricRecord[];
+  externalProbeNotice: string;
+}
+
+export interface ElevenLabsVoiceOption {
+  id: string;
+  name: string;
+  category: string;
+  accent: string | null;
+  gender: string | null;
+}
 
 export interface ConfigStatusResponse {
   mode: PersistenceMode;
@@ -21,11 +47,13 @@ export interface ConfigStatusResponse {
 }
 
 export interface PilotStateResponse {
+  currentProfileId?: string | null;
   profiles: PilotProfile[];
   orders: DeliveryOrder[];
   metrics: PilotMetrics;
   weatherReport: WeatherReport | null;
   riderPublicProfiles: RiderPublicProfileView[];
+  locations: RiderLocationView[];
 }
 
 async function getAuthHeaders(): Promise<Record<string, string>> {
@@ -236,3 +264,77 @@ export async function clearSandboxData(): Promise<{ ok: boolean }> {
   const res = await fetch('/api/sandbox/clear', { method: 'POST', headers });
   return handleJson<{ ok: boolean }>(res);
 }
+
+export async function fetchRiderLocations(
+  actorRole: UserRole,
+  actorProfileId?: string
+): Promise<{ locations: RiderLocationView[] }> {
+  const params = new URLSearchParams({ role: actorRole });
+  if (actorProfileId) {
+    params.set('profileId', actorProfileId);
+  }
+  const headers = await getAuthHeaders();
+  const res = await fetch(`/api/locations?${params.toString()}`, { headers });
+  return handleJson<{ locations: RiderLocationView[] }>(res);
+}
+
+export async function updateMyLocation(payload: {
+  lat: number;
+  lng: number;
+  accuracyMeters: number | null;
+  trackingActive: boolean;
+  permissionState: 'granted' | 'denied' | 'unavailable';
+  activeOrderId: string | null;
+  actorRole: UserRole;
+  actorProfileId?: string;
+}): Promise<{ location: RiderLocationView }> {
+  const headers = await getAuthHeaders();
+  const res = await fetch('/api/locations/me', {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify(payload),
+  });
+  return handleJson<{ location: RiderLocationView }>(res);
+}
+
+export async function fetchTtsStatus(actorRole: UserRole): Promise<TtsStatusResponse> {
+  const headers = await getAuthHeaders();
+  headers['x-pilot-role'] = actorRole;
+  const res = await fetch(`/api/tts/status?role=${encodeURIComponent(actorRole)}`, { headers });
+  return handleJson<TtsStatusResponse>(res);
+}
+
+export async function fetchElevenLabsVoices(
+  actorRole: UserRole
+): Promise<{ voices: ElevenLabsVoiceOption[] }> {
+  const headers = await getAuthHeaders();
+  headers['x-pilot-role'] = actorRole;
+  const res = await fetch(`/api/tts/elevenlabs/voices?role=${encodeURIComponent(actorRole)}`, {
+    headers,
+  });
+  return handleJson<{ voices: ElevenLabsVoiceOption[] }>(res);
+}
+
+export async function evaluateTts(
+  payload: {
+    provider: TtsProviderId;
+    persona: VoicePersonaId;
+    text: string;
+    comparisonMode: TtsComparisonMode;
+    modelOverride?: string;
+    voiceIdOverride?: string;
+    actorRole: UserRole;
+  },
+  signal?: AbortSignal
+): Promise<{ result: TtsEvaluationResult }> {
+  const headers = await getAuthHeaders();
+  headers['x-pilot-role'] = payload.actorRole;
+  const res = await fetch('/api/tts/evaluate', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(payload),
+    signal,
+  });
+  return handleJson<{ result: TtsEvaluationResult }>(res);
+}
+

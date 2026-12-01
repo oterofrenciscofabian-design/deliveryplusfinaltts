@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   buildPublicRiderProfile,
   canEditRiderPublicProfile,
+  canViewRiderLocation,
   canViewRiderPublicProfile,
   classifyLocationFreshness,
   resolvePersistenceMode,
+  validateRiderLocationInput,
   validateRiderPublicProfileInput,
 } from './pilotPolicy';
+import { resolvePilotMapAdapter } from '../infrastructure/mapAdapter';
 
 test('resolvePersistenceMode fails in production without Supabase config', () => {
   const prodMissing = resolvePersistenceMode({
@@ -193,3 +196,94 @@ test('classifyLocationFreshness distinguishes live, stale, denied, and unavailab
   assert.equal(stale.state, 'stale');
   assert.ok(stale.label.includes('Señal vencida'));
 });
+
+test('validateRiderLocationInput and canViewRiderLocation enforce coordinate validity and active-order scope', () => {
+  const invalidCoords = validateRiderLocationInput({
+    lat: 120,
+    lng: -55.9,
+    trackingActive: true,
+    permissionState: 'granted',
+  });
+  assert.equal(invalidCoords.valid, false);
+
+  const deniedClearsTracking = validateRiderLocationInput({
+    lat: 0,
+    lng: 0,
+    trackingActive: true,
+    permissionState: 'denied',
+  });
+  assert.equal(deniedClearsTracking.valid, true);
+  assert.equal(deniedClearsTracking.normalized?.trackingActive, false);
+
+  const valid = validateRiderLocationInput({
+    lat: -27.3671,
+    lng: -55.936,
+    accuracyMeters: 18.4,
+    trackingActive: true,
+    permissionState: 'granted',
+    activeOrderId: 'ord-1',
+  });
+  assert.equal(valid.valid, true);
+  assert.equal(valid.normalized?.accuracyMeters, 18);
+
+  const location = {
+    riderProfileId: 'rep-1',
+    activeOrderId: 'ord-1',
+    trackingActive: true,
+  };
+  const orders = [
+    { id: 'ord-1', requesterId: 'emp-1', assignedRiderId: 'rep-1', status: 'en_camino_entrega' as const },
+    { id: 'ord-2', requesterId: 'com-1', assignedRiderId: 'rep-2', status: 'asignado' as const },
+  ];
+
+  assert.equal(canViewRiderLocation({ actorRole: 'admin', location, orders }).allowed, true);
+  assert.equal(
+    canViewRiderLocation({ actorRole: 'repartidor', actorProfileId: 'rep-1', location, orders }).allowed,
+    true
+  );
+  assert.equal(
+    canViewRiderLocation({ actorRole: 'repartidor', actorProfileId: 'rep-2', location, orders }).allowed,
+    false
+  );
+  assert.equal(
+    canViewRiderLocation({ actorRole: 'emprendedor', actorProfileId: 'emp-1', location, orders }).allowed,
+    true
+  );
+  assert.equal(
+    canViewRiderLocation({ actorRole: 'comercio', actorProfileId: 'com-1', location, orders }).allowed,
+    false
+  );
+
+  // Al entregarse el pedido, el solicitante ya no debe ver coordenadas
+  const deliveredOrders = [
+    { id: 'ord-1', requesterId: 'emp-1', assignedRiderId: 'rep-1', status: 'entregado' as const },
+  ];
+  assert.equal(
+    canViewRiderLocation({
+      actorRole: 'emprendedor',
+      actorProfileId: 'emp-1',
+      location,
+      orders: deliveredOrders,
+    }).allowed,
+    false
+  );
+});
+
+test('resolvePilotMapAdapter stays disabled until explicitTilesEnabled=true and a non-placeholder key exist', () => {
+  const lockedEvenWithKey = resolvePilotMapAdapter('pk_test_maptiler_123', false);
+  assert.equal(lockedEvenWithKey.enabled, false);
+  assert.equal(lockedEvenWithKey.tileUrlTemplate, null);
+
+  const missing = resolvePilotMapAdapter('', true);
+  assert.equal(missing.enabled, false);
+  assert.equal(missing.tileUrlTemplate, null);
+
+  const placeholder = resolvePilotMapAdapter('YOUR_MAPTILER_PUBLIC_KEY', true);
+  assert.equal(placeholder.enabled, false);
+
+  const configured = resolvePilotMapAdapter('pk_test_maptiler_123', true);
+  assert.equal(configured.enabled, true);
+  assert.ok(configured.tileUrlTemplate?.includes('api.maptiler.com/maps/streets-v2-dark'));
+  assert.ok(configured.attribution?.includes('MapTiler'));
+});
+

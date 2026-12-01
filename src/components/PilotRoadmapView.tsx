@@ -96,41 +96,41 @@ export function PilotRoadmapView({
         <section className="space-y-4 rounded-xl border border-[#16233B] bg-[#080F1D] p-6">
           <div className="flex items-center gap-2 border-b border-[#16233B] pb-3">
             <CheckSquare className="h-5 w-5 text-[#38BDF8]" aria-hidden="true" />
-            <h2 className="text-lg font-bold text-white">Qué está implementado en local</h2>
+            <h2 className="text-lg font-bold text-white">Qué ya está implementado y qué está bloqueado</h2>
           </div>
           <ul className="space-y-2.5 text-sm text-slate-300">
-            <li>• Etapa 1 (preparada): migraciones SQL 0001/0002 y políticas RLS sin service_role para flujos normales (aún pendiente de ejecución y prueba real en tu instancia de Supabase).</li>
-            <li>• Etapa 2 (implementada en local): consentimiento explícito del repartidor, ficha pública acotada a solicitantes con envío asignado y umbral mínimo de 5 entregas reales.</li>
-            <li>• Clima OpenWeather en servidor con atribución, caché TTL y estado explícito &ldquo;Clima no disponible&rdquo; si falta la clave.</li>
-            <li>• Flujo de envíos con transiciones validadas, demoras, reclamos y cancelaciones auditables.</li>
+            <li>• RLS activo en las 6 tablas iniciales (confirmado), pero permisos por rol y consentimiento aún pendientes de prueba con las 4 cuentas reales.</li>
+            <li>• Migración 0004 preparada: tabla auditada profile_role_audit y refuerzo del trigger anti-escalada antes de promover la cuenta admin de prueba.</li>
+            <li>• Etapa 2 y tracking GPS preparados con corte automático al entregar/cancelar y detección de señal vencida (&gt; 2 min).</li>
+            <li>• Clima OpenWeather Free y mapa MapTiler Flex desactivados por defecto (VITE_MAP_TILES_ENABLED=false) hasta validar Auth/RLS y permisos reales de GPS.</li>
           </ul>
         </section>
 
         <section className="space-y-4 rounded-xl border border-[#16233B] bg-[#080F1D] p-6">
           <div className="flex items-center gap-2 border-b border-[#16233B] pb-3">
             <ShieldAlert className="h-5 w-5 text-amber-400" aria-hidden="true" />
-            <h2 className="text-lg font-bold text-white">Qué falta validar y decisiones tuyas</h2>
+            <h2 className="text-lg font-bold text-white">Orden obligatorio de validación</h2>
           </div>
           <ul className="space-y-2.5 text-sm text-slate-300">
             <li>
-              <strong className="text-white">Verificación real en Supabase:</strong> ejecutar las
-              migraciones 0001, 0002 y 0003 en tu proyecto y probar Auth + RLS con los 4 roles antes
-              de usar con usuarios reales.
+              <strong className="text-white">1. Aplicar 0004 y probar 4 cuentas aisladas:</strong>{' '}
+              comprobar qué permite y qué bloquea comercio, emprendedor, repartidor y admin, más
+              consentimiento público de Etapa 2 y registro en profile_role_audit.
             </li>
             <li>
-              <strong className="text-white">Clima (OpenWeather vs alternativas):</strong> OpenWeather
-              Free (Current + Forecast 5d/3h, hasta 60 req/min y 1M/mes) permite uso comercial con
-              atribución visible; Startup cuesta USD 40/mes; Open-Meteo comercial desde ~USD 29/mes.
+              <strong className="text-white">2. Activar OpenWeather Free:</strong> cargar{' '}
+              <span className="font-mono text-[#38BDF8]">OPENWEATHER_API_KEY</span> solo en servidor
+              (60 req/min y 1M/mes con atribución visible).
             </li>
             <li>
-              <strong className="text-white">Mapa y tracking (desactivado):</strong> los tiles
-              públicos de OpenStreetMap no sirven para operación comercial. Requiere aprobar proveedor
-              pago (Stadia Maps desde USD 20/mes o MapTiler desde USD 30/mes) y pruebas en teléfonos
-              reales.
+              <strong className="text-white">3. Probar GPS real antes de encender tiles:</strong>{' '}
+              validar permiso denegado, ubicación autorizada y señal vencida en dispositivos reales.
             </li>
             <li>
-              <strong className="text-white">Etapa 4 (Asistente de pedidos):</strong> pendiente para
-              después de validar Etapa 1 y 2.
+              <strong className="text-white">4. Activar MapTiler Flex (USD 30/mes):</strong>{' '}
+              restringir <span className="font-mono text-[#38BDF8]">VITE_MAPTILER_API_KEY</span> por
+              Allowed HTTP Origins, fijar Spending Limit y habilitar{' '}
+              <span className="font-mono text-[#38BDF8]">VITE_MAP_TILES_ENABLED=true</span>.
             </li>
           </ul>
         </section>

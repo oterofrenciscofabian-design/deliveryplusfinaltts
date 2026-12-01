@@ -5,6 +5,7 @@ import { HeroLanding } from './components/HeroLanding';
 import { OperationsWorkspace } from './components/OperationsWorkspace';
 import { ProfilesView } from './components/ProfilesView';
 import { PilotRoadmapView } from './components/PilotRoadmapView';
+import { TtsEvaluationLab } from './components/TtsEvaluationLab';
 import { CreateOrderModal } from './components/CreateOrderModal';
 import { AuthPanel } from './components/AuthPanel';
 import { getBrowserSupabaseClient } from './infrastructure/supabaseClient';
@@ -19,11 +20,16 @@ import {
   fetchPilotState,
   seedSandboxData,
   transitionOrder,
+  updateMyLocation,
   updateRiderAvailability,
   updateWeatherReport,
   upsertRiderPublicProfile,
   type ConfigStatusResponse,
 } from './services/pilotApi';
+import {
+  subscribePilotRealtime,
+  type RealtimeConnectionStatus,
+} from './services/realtimeSync';
 import {
   ROLE_LABELS,
   type DeliveryOrder,
@@ -37,7 +43,7 @@ import {
   type WeatherCondition,
   type WeatherReport,
 } from './domain/dispatch';
-import type { RiderPublicProfileView } from './domain/pilotPolicy';
+import type { RiderLocationView, RiderPublicProfileView } from './domain/pilotPolicy';
 import type { LiveWeatherPayload } from './domain/weather';
 
 export default function App() {
@@ -50,12 +56,16 @@ export default function App() {
   const [activeProfileId, setActiveProfileId] = useState<string>('');
   const [profiles, setProfiles] = useState<PilotProfile[]>([]);
   const [riderPublicProfiles, setRiderPublicProfiles] = useState<RiderPublicProfileView[]>([]);
+  const [locations, setLocations] = useState<RiderLocationView[]>([]);
   const [orders, setOrders] = useState<DeliveryOrder[]>([]);
   const [metrics, setMetrics] = useState<PilotMetrics | null>(null);
   const [weatherReport, setWeatherReport] = useState<WeatherReport | null>(null);
   const [liveWeather, setLiveWeather] = useState<LiveWeatherPayload | null>(null);
   const [liveWeatherLoading, setLiveWeatherLoading] = useState<boolean>(false);
   const [liveWeatherError, setLiveWeatherError] = useState<string | null>(null);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [realtimeStatus, setRealtimeStatus] =
+    useState<RealtimeConnectionStatus>('disconnected');
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [createOrderOpen, setCreateOrderOpen] = useState<boolean>(false);
@@ -129,6 +139,7 @@ export default function App() {
         setLoading(false);
         setProfiles([]);
         setRiderPublicProfiles([]);
+        setLocations([]);
         setOrders([]);
         setMetrics(null);
         return;
@@ -140,14 +151,18 @@ export default function App() {
         const data = await fetchPilotState(role, profileId);
         setProfiles(data.profiles);
         setRiderPublicProfiles(data.riderPublicProfiles ?? []);
+        setLocations(data.locations ?? []);
         setOrders(data.orders);
         setMetrics(data.metrics);
         setWeatherReport(data.weatherReport);
+        setLastSyncedAt(new Date().toISOString());
 
         // En Supabase, el rol real proviene de la fila autenticada del usuario (no del selector local)
         if (configStatus?.mode === 'supabase' && data.profiles.length > 0) {
           const ownProfile =
-            data.profiles.length === 1 ? data.profiles[0] : data.profiles[0];
+            (data.currentProfileId
+              ? data.profiles.find((p) => p.id === data.currentProfileId)
+              : undefined) ?? data.profiles[0];
           if (ownProfile) {
             setActiveRole(ownProfile.role);
             setActiveProfileId(ownProfile.id);
@@ -202,6 +217,9 @@ export default function App() {
   function handleChangeRole(nextRole: UserRole, explicitProfileId?: string) {
     if (configStatus?.mode === 'supabase') return;
     setActiveRole(nextRole);
+    if (nextRole !== 'admin' && activeSection === 'tts_lab') {
+      setActiveSection('operacion');
+    }
     if (nextRole === 'admin') {
       setActiveProfileId('');
       return;
@@ -218,10 +236,37 @@ export default function App() {
     await loadState(activeRole, activeRole === 'admin' ? undefined : activeProfileId || undefined);
   }
 
+  useEffect(() => {
+    if (configStatus?.mode !== 'supabase' || !supabase || !authUserEmail) {
+      setRealtimeStatus('disconnected');
+      return;
+    }
+
+    const unsubscribe = subscribePilotRealtime({
+      supabase,
+      onSyncNeeded: () => {
+        void loadState(activeRole, activeRole === 'admin' ? undefined : activeProfileId || undefined);
+      },
+      onStatusChange: setRealtimeStatus,
+    });
+
+    const handleOnline = () => {
+      void loadState(activeRole, activeRole === 'admin' ? undefined : activeProfileId || undefined);
+    };
+    window.addEventListener('online', handleOnline);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      unsubscribe();
+    };
+  }, [configStatus?.mode, supabase, authUserEmail, activeRole, activeProfileId, loadState]);
+
   async function handleSignOut() {
     if (!supabase) return;
     await supabase.auth.signOut();
     setProfiles([]);
+    setRiderPublicProfiles([]);
+    setLocations([]);
     setOrders([]);
     setMetrics(null);
   }
@@ -314,6 +359,26 @@ export default function App() {
     await refreshCurrent();
   }
 
+  async function handleUpdateMyLocation(payload: {
+    lat: number;
+    lng: number;
+    accuracyMeters: number | null;
+    trackingActive: boolean;
+    permissionState: 'granted' | 'denied' | 'unavailable';
+    activeOrderId: string | null;
+  }) {
+    const { location } = await updateMyLocation({
+      ...payload,
+      actorRole: activeRole,
+      actorProfileId: activeProfile?.id,
+    });
+    setLocations((prev) => {
+      const next = prev.filter((item) => item.riderProfileId !== location.riderProfileId);
+      return [location, ...next];
+    });
+    setLastSyncedAt(new Date().toISOString());
+  }
+
   async function handleSeedSandbox() {
     await seedSandboxData();
     await refreshCurrent();
@@ -334,6 +399,8 @@ export default function App() {
     <div className="flex min-h-screen flex-col bg-[#05070B] text-[#F1F5F9]">
       <TopNav
         activeSection={activeSection}
+        activeRole={activeRole}
+        showTtsLab={isSupabaseMode ? activeProfile?.role === 'admin' : activeRole === 'admin'}
         onNavigate={setActiveSection}
         onOpenCreateOrder={() => setCreateOrderOpen(true)}
       />
@@ -396,26 +463,32 @@ export default function App() {
                 onChangeRole={handleChangeRole}
                 profiles={profiles}
                 riderPublicProfiles={riderPublicProfiles}
+                locations={locations}
                 orders={orders}
                 weatherReport={weatherReport}
                 liveWeather={liveWeather}
                 liveWeatherLoading={liveWeatherLoading}
                 liveWeatherError={liveWeatherError}
+                lastSyncedAt={lastSyncedAt}
+                realtimeStatus={realtimeStatus}
                 loading={loading}
                 error={error}
                 onRetry={refreshCurrent}
+                onRefreshNow={refreshCurrent}
                 onRefreshLiveWeather={loadLiveWeather}
                 onOpenCreateOrder={() => setCreateOrderOpen(true)}
                 onGoToProfiles={() => setActiveSection('perfiles')}
                 onAssignOrder={handleAssignOrder}
                 onTransitionOrder={handleTransitionOrder}
                 onUpdateWeather={handleUpdateWeather}
+                onUpdateMyLocation={handleUpdateMyLocation}
                 onSeedSandbox={handleSeedSandbox}
               />
             )}
 
             {activeSection === 'perfiles' && (
               <ProfilesView
+                isSupabaseMode={isSupabaseMode}
                 profiles={profiles}
                 riderPublicProfiles={riderPublicProfiles}
                 activeRole={activeRole}
@@ -433,6 +506,12 @@ export default function App() {
                 persistenceMode={configStatus?.mode ?? 'local_dev'}
                 onSeedSandbox={handleSeedSandbox}
                 onClearSandbox={handleClearSandbox}
+              />
+            )}
+
+            {activeSection === 'tts_lab' && (
+              <TtsEvaluationLab
+                activeRole={isSupabaseMode ? (activeProfile?.role ?? 'comercio') : activeRole}
               />
             )}
           </>
