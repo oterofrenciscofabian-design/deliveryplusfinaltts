@@ -34,7 +34,8 @@ interface TtsEvaluationLabProps {
   activeRole: UserRole;
 }
 
-const PROVIDER_ORDER: TtsProviderId[] = ['gemini', 'elevenlabs', 'vozsur', 'chatterbox'];
+// Solo estos dos proveedores están activos en el laboratorio.
+const PROVIDER_ORDER: TtsProviderId[] = ['elevenlabs', 'vozsur'];
 
 const GEMINI_PREBUILT_VOICES = [
   { id: 'Kore', label: 'Kore (femenina)' },
@@ -85,7 +86,7 @@ export function TtsEvaluationLab({ activeRole }: TtsEvaluationLabProps) {
   const [text, setText] = useState<string>(TTS_COMPARABLE_PRESETS[0].text);
 
   const [selectedProviders, setSelectedProviders] = useState<Record<TtsProviderId, boolean>>({
-    gemini: true,
+    gemini: false,
     elevenlabs: true,
     vozsur: true,
     chatterbox: false,
@@ -342,13 +343,13 @@ export function TtsEvaluationLab({ activeRole }: TtsEvaluationLabProps) {
       `Escenario: ${persona === 'valentina' ? 'Valentina (mujer AR)' : 'Mateo (hombre AR)'} | Modo: ${comparisonMode}`,
       `Texto (${trimmedText.length} chars): "${trimmedText}"`,
       '',
-      '| Criterio | Gemini TTS | ElevenLabs | VozSur (ref.) | Chatterbox (Ronda 2) |',
-      '| --- | --- | --- | --- | --- |',
+      '| Criterio | ElevenLabs | VozSur |',
+      '| --- | --- | --- |',
       ...TTS_RUBRIC_CRITERIA.map(
         (c) =>
-          `| ${c.label} | ${rubricScores.gemini[c.id] ?? '—'} | ${rubricScores.elevenlabs[c.id] ?? '—'} | ${rubricScores.vozsur[c.id] ?? '—'} | ${rubricScores.chatterbox[c.id] ?? '—'} |`
+          `| ${c.label} | ${rubricScores.elevenlabs[c.id] ?? '—'} | ${rubricScores.vozsur[c.id] ?? '—'} |`
       ),
-      `| Promedio manual | ${rubricTotals.gemini.avg} | ${rubricTotals.elevenlabs.avg} | ${rubricTotals.vozsur.avg} | ${rubricTotals.chatterbox.avg} |`,
+      `| Promedio manual | ${rubricTotals.elevenlabs.avg} | ${rubricTotals.vozsur.avg} |`,
       '',
       ...PROVIDER_ORDER.map(
         (id) => `- Notas ${id}: ${rubricNotes[id].trim() || '(sin notas)'}`

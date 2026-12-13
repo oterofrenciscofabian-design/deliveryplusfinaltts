@@ -2110,20 +2110,23 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     }
   });
 
-  if (enableVite) {
-    if (process.env.NODE_ENV !== 'production') {
-      const vite = await createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
-      });
-      app.use(vite.middlewares);
-    } else {
-      const distDir = path.resolve(process.cwd(), 'dist');
-      app.use(express.static(distDir));
-      app.get('*', (_req, res) => {
-        res.sendFile(path.join(distDir, 'index.html'));
-      });
-    }
+  // Frontend: en desarrollo lo sirve Vite; en producción, el build de dist/.
+  // El servido de dist/ NO depende de enableVite (antes quedaba inactivo en producción
+  // y la app devolvía 404 en la raíz).
+  const distDir = path.resolve(process.cwd(), 'dist');
+  const hasBuild = fs.existsSync(path.join(distDir, 'index.html'));
+
+  if (enableVite && process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (hasBuild) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
   }
 
   return app;

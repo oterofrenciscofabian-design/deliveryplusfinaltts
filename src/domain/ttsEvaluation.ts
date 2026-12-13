@@ -172,15 +172,11 @@ export function validateTtsEvaluateInput(raw: unknown): {
   const body = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const errors: string[] = [];
 
+  // Solo ElevenLabs y VozSur están activos. Gemini y Chatterbox fueron retirados.
   const provider =
-    body.provider === 'chatterbox' ||
-    body.provider === 'elevenlabs' ||
-    body.provider === 'gemini' ||
-    body.provider === 'vozsur'
-      ? body.provider
-      : null;
+    body.provider === 'elevenlabs' || body.provider === 'vozsur' ? body.provider : null;
   if (!provider) {
-    errors.push('Proveedor inválido. Elegí gemini, elevenlabs, vozsur o chatterbox.');
+    errors.push('Proveedor inválido. Elegí elevenlabs o vozsur.');
   }
 
   const persona =

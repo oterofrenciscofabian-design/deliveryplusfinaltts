@@ -15,6 +15,8 @@ export interface ElevenLabsProviderOptions {
   apiKey?: string;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  /** URL del servicio propio (tts-delivery) usado como relay cuando no hay API key directa. */
+  relayUrl?: string;
 }
 
 export interface ElevenLabsVoiceSummary {
@@ -92,8 +94,37 @@ export async function fetchElevenLabsAccountVoices(
   fetchImpl: typeof fetch = fetch
 ): Promise<ElevenLabsVoiceSummary[]> {
   const key = apiKey.trim();
+  // Sin key directa: pedir el catálogo al servicio propio.
   if (!key) {
-    throw new Error('ELEVENLABS_API_KEY no está configurada en el servidor.');
+    const relay = (process.env.TTS_RELAY_URL ?? process.env.VOZSUR_API_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
+    if (!relay) {
+      throw new Error('ELEVENLABS_API_KEY no está configurada en el servidor.');
+    }
+    const { signal, cleanup } = combineAbortSignals(15_000, externalSignal);
+    try {
+      const res = await fetchImpl(`${relay}/api/elevenlabs/voices`, { method: 'GET', signal });
+      if (!res.ok) {
+        throw new Error(`El relay no pudo listar voces de ElevenLabs (${res.status}).`);
+      }
+      const data = (await res.json()) as {
+        voices?: Array<Record<string, unknown>>;
+        configured?: boolean;
+      };
+      if (data.configured === false) {
+        throw new Error('El relay no tiene credencial de ElevenLabs configurada.');
+      }
+      return (Array.isArray(data.voices) ? data.voices : []).map((v) => ({
+        id: String(v.voiceId ?? v.voice_id ?? ''),
+        name: String(v.name ?? 'Sin nombre'),
+        category: String(v.category ?? 'premade'),
+        accent: typeof v.accent === 'string' ? v.accent : null,
+        gender: typeof v.gender === 'string' ? v.gender : null,
+      })).filter((v) => v.id.length > 0);
+    } finally {
+      cleanup();
+    }
   }
 
   const { signal, cleanup } = combineAbortSignals(15_000, externalSignal);
@@ -137,6 +168,11 @@ export async function fetchElevenLabsAccountVoices(
 
 export function createElevenLabsProvider(options: ElevenLabsProviderOptions = {}): VoiceProvider {
   const getApiKey = () => (options.apiKey ?? process.env.ELEVENLABS_API_KEY ?? '').trim();
+  // Sin key directa, se usa el servicio propio como relay (mantiene ElevenLabs como motor).
+  const getRelayUrl = () =>
+    (options.relayUrl ?? process.env.TTS_RELAY_URL ?? process.env.VOZSUR_API_URL ?? '')
+      .trim()
+      .replace(/\/+$/, '');
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
@@ -146,11 +182,13 @@ export function createElevenLabsProvider(options: ElevenLabsProviderOptions = {}
 
     getConfigStatus(): TtsProviderConfigStatus {
       const key = getApiKey();
+      const relay = getRelayUrl();
+      const viaRelay = !key && relay.length > 0;
       return {
         provider: 'elevenlabs',
         label: 'ElevenLabs',
-        configured: key.length > 0,
-        missingEnvVars: key ? [] : ['ELEVENLABS_API_KEY'],
+        configured: key.length > 0 || viaRelay,
+        missingEnvVars: key || viaRelay ? [] : ['ELEVENLABS_API_KEY'],
         defaultModel: DEFAULT_MODEL,
         supportedModels: [
           {
@@ -165,8 +203,9 @@ export function createElevenLabsProvider(options: ElevenLabsProviderOptions = {}
           },
         ],
         personaVoices: PERSONA_VOICES,
-        commercialNotice:
-          'Atención piloto: el plan Free de ElevenLabs (10.000 créditos/mes) prohíbe uso comercial y restringe voces de la librería. Para producción se requiere plan pago (Starter/Creator+).',
+        commercialNotice: viaRelay
+          ? `Sin ELEVENLABS_API_KEY directa: la síntesis se hace vía el servicio propio (${relay}) con provider=elevenlabs. Mismo motor, credencial gestionada allá.`
+          : 'Atención piloto: el plan Free de ElevenLabs (10.000 créditos/mes) prohíbe uso comercial y restringe voces de la librería. Para producción se requiere plan pago (Starter/Creator+).',
       };
     },
 
@@ -201,11 +240,89 @@ export function createElevenLabsProvider(options: ElevenLabsProviderOptions = {}
         });
 
       const apiKey = getApiKey();
-      if (!apiKey) {
+      const relayUrl = getRelayUrl();
+      if (!apiKey && !relayUrl) {
         return fail(
           'not_configured',
-          'Falta configurar ELEVENLABS_API_KEY en el servidor para evaluar ElevenLabs.'
+          'Falta ELEVENLABS_API_KEY (o TTS_RELAY_URL/VOZSUR_API_URL para usar el servicio propio).'
         );
+      }
+
+      // --- Camino relay: mismo motor ElevenLabs, credencial del servicio propio ---
+      if (!apiKey && relayUrl) {
+        const { signal: rSignal, cleanup: rCleanup } = combineAbortSignals(timeoutMs, externalSignal);
+        try {
+          const rRes = await fetchImpl(`${relayUrl}/v1/audio/speech`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              input: params.text,
+              voice: voiceId,
+              provider: 'elevenlabs',
+              model,
+              response_format: 'wav',
+            }),
+            signal: rSignal,
+          });
+          if (rRes.status === 401 || rRes.status === 403) {
+            return fail('auth_failed', `El relay rechazó la credencial de ElevenLabs (${rRes.status}).`);
+          }
+          if (rRes.status === 429) {
+            return fail('quota_exceeded', 'El relay informó límite de tasa (429).');
+          }
+          if (!rRes.ok) {
+            const errRaw = await rRes.text().catch(() => '');
+            return fail(
+              rRes.status >= 500 ? 'service_unavailable' : 'invalid_input',
+              `Relay ElevenLabs devolvió ${rRes.status}: ${sanitizeProviderErrorMessage(errRaw || rRes.statusText)}`
+            );
+          }
+          const rType = (rRes.headers.get('content-type') ?? '').toLowerCase();
+          const rBuf = new Uint8Array(await rRes.arrayBuffer());
+          if (rBuf.byteLength === 0) {
+            return fail('service_unavailable', 'El relay devolvió audio vacío.');
+          }
+          const isWav =
+            rBuf.byteLength >= 12 &&
+            String.fromCharCode(rBuf[0], rBuf[1], rBuf[2], rBuf[3]) === 'RIFF' &&
+            String.fromCharCode(rBuf[8], rBuf[9], rBuf[10], rBuf[11]) === 'WAVE';
+          const isMp3 =
+            String.fromCharCode(rBuf[0], rBuf[1], rBuf[2]) === 'ID3' ||
+            (rBuf[0] === 0xff && (rBuf[1] & 0xe0) === 0xe0);
+          if (!rType.startsWith('audio/') && !isWav && !isMp3) {
+            return fail('unsupported_format', `El relay no devolvió audio (${rType || 'sin content-type'}).`);
+          }
+          const mime = isWav ? 'audio/wav' : isMp3 ? 'audio/mpeg' : rType.split(';')[0] || 'audio/mpeg';
+          return {
+            ok: true,
+            provider: 'elevenlabs',
+            providerLabel: 'ElevenLabs (vía servicio propio)',
+            persona: params.persona,
+            comparisonMode: params.comparisonMode,
+            model,
+            voiceId,
+            voiceLabel: params.voiceIdOverride
+              ? `Voz seleccionada (${params.voiceIdOverride})`
+              : personaVoice.voiceLabel,
+            voiceEquivalenceNotice: personaVoice.equivalenceNotice,
+            audioBase64: Buffer.from(rBuf).toString('base64'),
+            mimeType: mime,
+            format: isWav ? 'wav' : 'mp3',
+            sizeBytes: rBuf.byteLength,
+            audioDurationSeconds: null,
+            latencyMs: Date.now() - startedAt,
+            estimatedCostUsd,
+            costBasisNote: `${pricing.note} (síntesis vía servicio propio)`,
+            evaluatedAt: new Date().toISOString(),
+          };
+        } catch (err) {
+          if (isAbortOrTimeoutError(err)) {
+            return fail('timeout', `El relay superó ${Math.round(timeoutMs / 1000)}s o fue cancelado.`);
+          }
+          return fail('service_unavailable', sanitizeProviderErrorMessage(err));
+        } finally {
+          rCleanup();
+        }
       }
 
       const bodyPayload: Record<string, unknown> = {

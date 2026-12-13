@@ -4,9 +4,7 @@ import type {
   TtsMetricRecord,
   TtsProviderId,
 } from '../../domain/ttsEvaluation.ts';
-import { createChatterboxProvider } from './chatterboxProvider.ts';
 import { createElevenLabsProvider } from './elevenLabsProvider.ts';
-import { createGeminiTtsProvider } from './geminiTtsProvider.ts';
 import { createVozSurProvider } from './vozSurProvider.ts';
 import type { VoiceProvider } from './types.ts';
 
@@ -22,18 +20,20 @@ const MAX_METRICS = 30;
 export function createTtsProviderRegistry(
   customProviders?: Partial<Record<TtsProviderId, VoiceProvider>>
 ): TtsProviderRegistry {
-  const providers: Record<TtsProviderId, VoiceProvider> = {
-    gemini: customProviders?.gemini ?? createGeminiTtsProvider(),
+  // Proveedores activos del laboratorio: ElevenLabs y VozSur.
+  // Gemini y Chatterbox fueron retirados (ya no se instancian ni se ofrecen).
+  const providers: Partial<Record<TtsProviderId, VoiceProvider>> = {
     elevenlabs: customProviders?.elevenlabs ?? createElevenLabsProvider(),
     vozsur: customProviders?.vozsur ?? createVozSurProvider(),
-    chatterbox: customProviders?.chatterbox ?? createChatterboxProvider(),
   };
 
   const metrics: TtsMetricRecord[] = [];
 
   return {
     listProviders() {
-      return [providers.gemini, providers.elevenlabs, providers.vozsur, providers.chatterbox];
+      return [providers.elevenlabs, providers.vozsur].filter(
+        (p): p is VoiceProvider => Boolean(p)
+      );
     },
 
     getProvider(id: TtsProviderId) {
