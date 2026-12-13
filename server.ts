@@ -2110,6 +2110,14 @@ export async function createAppServer(options: CreateAppServerOptions = {}) {
     }
   });
 
+  // Rutas /api inexistentes: responder JSON 404 en vez de caer en el catch-all
+  // del SPA (antes devolvía index.html con 200 y rompía el parseo del cliente).
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `Endpoint no encontrado: ${req.method} /api${req.path}`,
+    });
+  });
+
   // Frontend: en desarrollo lo sirve Vite; en producción, el build de dist/.
   // El servido de dist/ NO depende de enableVite (antes quedaba inactivo en producción
   // y la app devolvía 404 en la raíz).
